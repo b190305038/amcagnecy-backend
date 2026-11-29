@@ -31,14 +31,12 @@ from .models import (
     Region,
     SalesOrder,
     Salesman,
-    Shop,
     ShopCategory,
     StockEntry,
     ShopReview,
     Target,
     Territory,
     Unit,
-    Visit,
 )
 
 
@@ -68,12 +66,6 @@ class ProductSerializer(serializers.ModelSerializer):
 class TargetSerializer(serializers.ModelSerializer):
     class Meta:
         model = Target
-        fields = "__all__"
-
-
-class ShopSerializer(serializers.ModelSerializer):
-    class Meta:
-        model = Shop
         fields = "__all__"
 
 
@@ -134,6 +126,17 @@ class SalesOrderSerializer(serializers.ModelSerializer):
                         raise serializers.ValidationError(
                             {"srEmail": "You may only record sales for yourself or employees who report to you."}
                         )
+
+        # Confirm Delivery — Super Admin only. Whoever may place a sale could
+        # otherwise also close out its own delivery (and, since quantities
+        # became editable there, adjust the invoice total) — a financial-close
+        # action, not a sales-floor one. Only gate the actual transition, not
+        # every edit to an already-confirmed order (e.g. a later payment PATCH).
+        if self.instance is not None and attrs.get("stage") == "Confirmed" and self.instance.stage != "Confirmed":
+            if user is None or not getattr(user, "is_authenticated", False) or user.role != "Manager":
+                raise serializers.ValidationError(
+                    {"stage": "Only a Super Admin may confirm delivery on an order."}
+                )
         return attrs
 
     def create(self, validated_data):
@@ -188,7 +191,7 @@ class AttendanceSerializer(serializers.ModelSerializer):
         model = Attendance
         fields = [
             "pk", "sr_id", "name", "email", "check_in", "check_out",
-            "status", "visits", "date", "inLoc", "outLoc",
+            "status", "date", "inLoc", "outLoc",
             "lateMinutes", "earlyMinutes",
         ]
         # Derived server-side from the punch times; a client can't set them.
@@ -204,7 +207,6 @@ class AttendanceSerializer(serializers.ModelSerializer):
             "in": data["check_in"],
             "out": data["check_out"],
             "status": data["status"],
-            "visits": data["visits"],
             "date": data["date"],
             "inLoc": data["inLoc"],
             "outLoc": data["outLoc"],
@@ -271,12 +273,6 @@ class AttendanceSerializer(serializers.ModelSerializer):
 class LedgerEntrySerializer(serializers.ModelSerializer):
     class Meta:
         model = LedgerEntry
-        fields = "__all__"
-
-
-class VisitSerializer(serializers.ModelSerializer):
-    class Meta:
-        model = Visit
         fields = "__all__"
 
 
@@ -406,6 +402,9 @@ class DealerSerializer(serializers.ModelSerializer):
         fields = [
             "code", "name", "region", "area", "area_code", "territory", "territory_code",
             "ase", "ase_name", "contact_number", "address", "createdAt",
+            # Absorbed from the removed Shop/Outlet model:
+            "category", "zone", "district", "thana", "owner",
+            "credit", "due", "sales30d", "srEmail",
         ]
         read_only_fields = ["createdAt"]
 

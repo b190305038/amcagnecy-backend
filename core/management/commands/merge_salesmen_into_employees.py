@@ -11,7 +11,7 @@ up on invoices/reports with no Employee login behind it at all.
 
 Both are matched to the Employee directory BY NAME everywhere the app does
 hierarchy/visibility/"who sold this" resolution (core/visibility.py,
-sales_report.py's ASE Name, the Dashboard/Reports/Targets/Visits/Attendance
+sales_report.py's ASE Name, the Dashboard/Reports/Targets/Attendance
 pickers) — so a name with no matching Employee just doesn't show up anywhere
 an Employee is expected, even though real sales exist under it.
 
@@ -135,7 +135,7 @@ class Command(BaseCommand):
             "Placeholder emails (@amcagency.local) and random passwords were generated — "
             "edit each one's real email from the HR page and reset their password before they "
             "actually need to log in. Starting now they'll correctly show up everywhere a real "
-            "employee is expected (Dashboard, Reports, Targets, Visits, Attendance, the ASE/Sale-by "
+            "employee is expected (Dashboard, Reports, Targets, Attendance, the ASE/Sale-by "
             "name on past invoices and the MTD/YTD report)."
         )
         for id_no, name, email, password in created_rows:

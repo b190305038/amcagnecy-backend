@@ -1,6 +1,6 @@
 """
-One-time reset: wipe every business record (products, users, sales, shops,
-payments, visits, attendance, ledger, offers, HR...) and replace the product
+One-time reset: wipe every business record (products, users, sales, dealers,
+payments, attendance, ledger, offers, HR...) and replace the product
 catalogue and login accounts with the real, production data the client
 supplied. Master option-lists (Brand/Unit/Category/Segment/Area/... and
 Company settings) are left alone except for get_or_create-ing the few entries
@@ -32,10 +32,9 @@ from core.models import (
     ProductSegment,
     SalesOrder,
     Salesman,
-    Shop,
+    Dealer,
     ShopReview,
     Target,
-    Visit,
 )
 
 User = get_user_model()
@@ -72,13 +71,12 @@ class Command(BaseCommand):
             Payout,
             ShopReview,
             LedgerEntry,
-            Visit,
             Attendance,
             DamageRecord,
             Target,
             SalesOrder,   # cascades InvoiceLine
             Salesman,
-            Shop,
+            Dealer,
             Employee,     # cascades PromotionHistory / EmployeeReward / EmployeePunishment
             Product,
         ):

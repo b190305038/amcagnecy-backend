@@ -28,13 +28,10 @@ from .specs import (
     PRODUCT_SPEC,
     SALESMAN_SPEC,
     SALES_ORDER_SPEC,
-    SHOP_SPEC,
     TARGET_SPEC,
-    VISIT_SPEC,
     next_dealer_code,
     next_employee_id,
     next_salesman_id,
-    next_shop_code,
 )
 
 from .models import (
@@ -62,14 +59,12 @@ from .models import (
     Region,
     SalesOrder,
     Salesman,
-    Shop,
     ShopCategory,
     ShopReview,
     StockEntry,
     Target,
     Territory,
     Unit,
-    Visit,
 )
 from .serializers import (
     AccountHeadSerializer,
@@ -99,11 +94,9 @@ from .serializers import (
     SalesmanSerializer,
     ShopCategorySerializer,
     ShopReviewSerializer,
-    ShopSerializer,
     TargetSerializer,
     TerritorySerializer,
     UnitSerializer,
-    VisitSerializer,
 )
 
 
@@ -285,14 +278,13 @@ class TargetViewSet(ImportExportMixin, BaseViewSet):
         people = [user] + list(user.downline())
         id_set = {e.id_no for e in people}
 
-        direct_totals: dict[str, dict] = defaultdict(lambda: {"target_value": Decimal("0"), "shop_visit_target": 0})
+        direct_totals: dict[str, dict] = defaultdict(lambda: {"target_value": Decimal("0")})
         targets = Target.objects.filter(employee_id__in=id_set, status="Active").values(
-            "employee_id", "target_value", "shop_visit_target"
+            "employee_id", "target_value"
         )
         for t in targets:
             bucket = direct_totals[t["employee_id"]]
             bucket["target_value"] += t["target_value"] or Decimal("0")
-            bucket["shop_visit_target"] += t["shop_visit_target"] or 0
 
         children: dict[str, list] = defaultdict(list)
         for e in people:
@@ -308,7 +300,6 @@ class TargetViewSet(ImportExportMixin, BaseViewSet):
             for child_id in children.get(id_no, []):
                 child_total = rollup(child_id)
                 total["target_value"] += child_total["target_value"]
-                total["shop_visit_target"] += child_total["shop_visit_target"]
             memo[id_no] = total
             return total
 
@@ -316,31 +307,11 @@ class TargetViewSet(ImportExportMixin, BaseViewSet):
             {
                 "id_no": e.id_no,
                 "own_target_value": direct_totals[e.id_no]["target_value"],
-                "own_shop_visit_target": direct_totals[e.id_no]["shop_visit_target"],
                 "team_target_value": rollup(e.id_no)["target_value"],
-                "team_shop_visit_target": rollup(e.id_no)["shop_visit_target"],
             }
             for e in people
         ]
         return Response(rows)
-
-
-class ShopViewSet(ImportExportMixin, BaseViewSet):
-    module = "shops"
-    queryset = Shop.objects.all()
-    serializer_class = ShopSerializer
-    search_fields = ["code", "name", "owner", "area", "territory", "srName", "srEmail"]
-    filterset_fields = ["category", "area", "territory", "zone", "district", "thana", "srEmail"]
-    ordering_fields = ["code", "name", "sales30d", "due", "credit"]
-    spec = SHOP_SPEC
-    generate_id = staticmethod(next_shop_code)
-
-    def get_queryset(self):
-        # Accountant isn't part of the sales hierarchy (no downline), but
-        # needs company-wide outlet visibility for receivables (Shop.due).
-        return visibility.scope_by_email(
-            super().get_queryset(), self.request.user, "srEmail", full_roles={"Manager", "Accountant"}
-        )
 
 
 class SalesOrderViewSet(ImportExportMixin, BaseViewSet):
@@ -429,7 +400,7 @@ class AttendanceViewSet(ImportExportMixin, BaseViewSet):
     serializer_class = AttendanceSerializer
     search_fields = ["sr_id", "name", "email", "status"]
     filterset_fields = ["status", "date", "sr_id"]
-    ordering_fields = ["sr_id", "name", "visits"]
+    ordering_fields = ["sr_id", "name", "date"]
     spec = ATTENDANCE_SPEC
 
     def get_queryset(self):
@@ -499,20 +470,6 @@ class LedgerEntryViewSet(BaseViewSet):
         if not user or not user.is_authenticated or user.role not in {"Manager", "Administrative", "Accountant"}:
             return qs.none()
         return qs
-
-
-class VisitViewSet(ImportExportMixin, BaseViewSet):
-    module = "visits"
-    queryset = Visit.objects.all()
-    serializer_class = VisitSerializer
-    search_fields = ["sr", "shop", "outcome", "note"]
-    filterset_fields = ["sr", "srId", "shop", "outcome"]
-    ordering_fields = ["id", "time"]
-    spec = VISIT_SPEC
-
-    def get_queryset(self):
-        # Visit has no email field at all, only the SR's name — scope on that.
-        return visibility.scope_by_name(super().get_queryset(), self.request.user, "sr")
 
 
 class PaymentViewSet(ImportExportMixin, BaseViewSet):
@@ -674,17 +631,27 @@ class TerritoryViewSet(SettingsViewSet):
 
 
 class DealerViewSet(ImportExportMixin, BaseViewSet):
+    """Dealer absorbed the old standalone Shop/Outlet model — one CRUD for
+    what used to be two (an outlet and the dealer it traded under), so there's
+    no separate /shops/ endpoint anymore; everything a sale/payment is
+    recorded against lives here."""
+
     module = "shops"
     queryset = Dealer.objects.select_related("ase").all()
     serializer_class = DealerSerializer
-    search_fields = ["code", "name", "region", "area", "territory", "contact_number", "address"]
-    filterset_fields = ["region", "area", "territory", "ase"]
-    ordering_fields = ["code", "name", "createdAt"]
+    search_fields = ["code", "name", "region", "area", "territory", "contact_number", "address", "owner", "srEmail"]
+    filterset_fields = ["region", "area", "territory", "ase", "category", "zone", "district", "thana", "srEmail"]
+    ordering_fields = ["code", "name", "createdAt", "sales30d", "due", "credit"]
     spec = DEALER_SPEC
     generate_id = staticmethod(next_dealer_code)
 
     def get_queryset(self):
-        return visibility.scope_by_employee_fk(super().get_queryset(), self.request.user, "ase")
+        # Accountant isn't part of the sales hierarchy (no downline), but
+        # needs company-wide dealer visibility for receivables (Dealer.due) —
+        # same exemption the old ShopViewSet carried.
+        return visibility.scope_by_email(
+            super().get_queryset(), self.request.user, "srEmail", full_roles={"Manager", "Accountant"}
+        )
 
 
 class CompanySettingsViewSet(SettingsViewSet):
@@ -742,7 +709,7 @@ def public_invoice(request, invoice_id):
         )
 
     company = CompanySettings.load()
-    shop = Shop.objects.filter(name=order.shop).first()
+    shop = Dealer.objects.filter(name=order.shop).first()
 
     # Paid / due are recomputed from the payment log rather than trusted from the
     # order row, so a scanned invoice always shows the true current balance.
@@ -788,7 +755,7 @@ def public_invoice(request, invoice_id):
                 "name": order.shop,
                 "owner": getattr(shop, "owner", ""),
                 "address": getattr(shop, "address", ""),
-                "phone": getattr(shop, "phone", ""),
+                "phone": getattr(shop, "contact_number", ""),
             },
             "company": {
                 "name": company.name,
@@ -820,11 +787,21 @@ def product_sales_report(request):
     except ValueError:
         return Response({"detail": "as_of must be a YYYY-MM-DD date."}, status=status.HTTP_400_BAD_REQUEST)
 
+    for param in ("mtd_start", "ytd_start"):
+        raw = (request.query_params.get(param) or "").strip()
+        if raw:
+            try:
+                date.fromisoformat(raw)
+            except ValueError:
+                return Response({"detail": f"{param} must be a YYYY-MM-DD date."}, status=status.HTTP_400_BAD_REQUEST)
+
     report = build_report(
         as_of,
         region=(request.query_params.get("region") or "").strip(),
         area=(request.query_params.get("area") or "").strip(),
         territory=(request.query_params.get("territory") or "").strip(),
+        mtd_start=(request.query_params.get("mtd_start") or "").strip(),
+        ytd_start=(request.query_params.get("ytd_start") or "").strip(),
     )
 
     if (request.query_params.get("ext") or "").lower() == "xlsx":

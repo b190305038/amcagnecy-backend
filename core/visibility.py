@@ -22,10 +22,10 @@ The policy, consistent with how the hierarchy is already used elsewhere
     all; every other role sees only their own Employee record.
   - Accounting's general ledger is tighter again: Manager and Administrative
     only — no sales-floor role has ever had any access to it, read or write.
-  - Money that flows through a specific outlet (Payment, Payout, CashbackTxn,
-    OfferAccrual) has no direct employee/email field, only a shop name — so
-    it's scoped indirectly, through which employee that Shop is assigned to
-    (Shop.srEmail).
+  - Money that flows through a specific dealer/outlet (Payment, Payout,
+    CashbackTxn, OfferAccrual) has no direct employee/email field, only a
+    name — so it's scoped indirectly, through which employee that Dealer is
+    assigned to (Dealer.srEmail).
 
 Several of these models only carry a free-text name or email snapshot, not a
 real foreign key (the Employee/Salesman split predates this module and is a
@@ -69,7 +69,7 @@ def scope_by_email(qs, user, field, full_roles=EVERYTHING):
 
 def scope_by_name(qs, user, field, full_roles=EVERYTHING):
     """Same as scope_by_email, but matching on a plain name field — used
-    where the model has no email at all (e.g. Visit.sr, Salesman.name)."""
+    where the model has no email at all (e.g. Salesman.name)."""
     if not user or not getattr(user, "is_authenticated", False):
         return qs.none()
     if user.role in full_roles:
@@ -131,25 +131,27 @@ def scope_hr_related(qs, user, employee_field="employee"):
 
 
 def scope_by_shop(qs, user, shop_field="shop", full_roles=EVERYTHING):
-    """For models that only carry a shop *name* (Payment, Payout, CashbackTxn,
-    OfferAccrual) — scoped indirectly through the Shop that name belongs to:
-    visible if that Shop's assigned officer (Shop.srEmail) is the user or in
-    their downline. A shop name with no matching Shop row, or a Shop with no
-    srEmail / an srEmail that matches no known Employee, passes through
-    unscoped — same "don't confidently hide what we can't confidently
-    attribute" rule as everywhere else in this module."""
+    """For models that only carry a dealer/outlet *name* (Payment, Payout,
+    CashbackTxn, OfferAccrual) — scoped indirectly through the Dealer that
+    name belongs to: visible if that Dealer's assigned officer
+    (Dealer.srEmail) is the user or in their downline. A name with no
+    matching Dealer row, or a Dealer with no srEmail / an srEmail that
+    matches no known Employee, passes through unscoped — same "don't
+    confidently hide what we can't confidently attribute" rule as everywhere
+    else in this module. (Dealer absorbed the old Shop/Outlet model — see
+    migration 0016_migrate_shops_into_dealers.)"""
     if not user or not getattr(user, "is_authenticated", False):
         return qs.none()
     if user.role in full_roles:
         return qs
-    from .models import Employee, Shop
+    from .models import Dealer, Employee
 
     _, emails = downline_names_and_emails(user)
     known = set(Employee.objects.exclude(email="").values_list("email", flat=True))
-    visible_shops = set(
-        Shop.objects.filter(Q(srEmail__in=emails) | ~Q(srEmail__in=known) | Q(srEmail="")).values_list(
+    visible_dealers = set(
+        Dealer.objects.filter(Q(srEmail__in=emails) | ~Q(srEmail__in=known) | Q(srEmail="")).values_list(
             "name", flat=True
         )
     )
-    known_shop_names = set(Shop.objects.values_list("name", flat=True))
-    return qs.filter(Q(**{f"{shop_field}__in": visible_shops}) | ~Q(**{f"{shop_field}__in": known_shop_names}))
+    known_dealer_names = set(Dealer.objects.values_list("name", flat=True))
+    return qs.filter(Q(**{f"{shop_field}__in": visible_dealers}) | ~Q(**{f"{shop_field}__in": known_dealer_names}))

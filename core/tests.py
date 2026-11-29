@@ -27,7 +27,6 @@ from core.models import (
     Product,
     Region,
     SalesOrder,
-    Shop,
     Territory,
 )
 
@@ -95,7 +94,7 @@ class AuthTests(BaseAPITest):
     def test_every_collection_is_readable_by_any_role(self):
         endpoints = [
             "products", "shops", "sales", "offers", "offer-accruals",
-            "salesmen", "attendance", "ledger", "visits", "payments",
+            "salesmen", "attendance", "ledger", "payments",
             "cashback-txns",
         ]
         self.as_role("warehouse@test.com")
@@ -115,7 +114,7 @@ class SaleWorkflowTests(BaseAPITest):
             sku="SKU-T1", name="Test Product", category="C", brand="B",
             unit="pc", price=Decimal("250.00"), stock=100,
         )
-        self.shop = Shop.objects.create(
+        self.shop = Dealer.objects.create(
             code="SHP-T1", name="Test Shop", category="Retail",
             area="A", territory="T", owner="Owner", due=Decimal("0"),
             sales30d=Decimal("0"),
@@ -213,7 +212,7 @@ class PaymentWorkflowTests(BaseAPITest):
     """Collecting cash against an existing invoice — the Accountant's job."""
 
     def setUp(self):
-        self.shop = Shop.objects.create(
+        self.shop = Dealer.objects.create(
             code="SHP-P1", name="Payer Shop", category="Retail", area="A",
             territory="T", owner="O", due=Decimal("500.00"),
         )
@@ -410,7 +409,7 @@ class AttendanceTests(BaseAPITest):
         created = self.client.post(
             "/api/attendance/",
             {"id": "SR-01", "name": "Imran", "email": "sr@test.com",
-             "in": "09:05", "out": "", "status": "Present", "visits": 0,
+             "in": "09:05", "out": "", "status": "Present",
              "date": "2026-07-18"},
             format="json",
         )
@@ -430,7 +429,7 @@ class AttendanceTests(BaseAPITest):
         self.as_role("warehouse@test.com")
         res = self.client.post(
             "/api/attendance/",
-            {"id": "SR-02", "name": "X", "status": "Present", "visits": 0,
+            {"id": "SR-02", "name": "X", "status": "Present",
              "date": "2026-07-18"},
             format="json",
         )
@@ -535,7 +534,7 @@ class DiscountPaymentTests(BaseAPITest):
     """A discount given on delivery reduces the due without inflating cash."""
 
     def setUp(self):
-        self.shop = Shop.objects.create(
+        self.shop = Dealer.objects.create(
             code="SHP-D1", name="Discount Shop", category="Retail", area="A",
             territory="T", owner="O", due=Decimal("1000.00"),
         )
@@ -604,7 +603,7 @@ class DealerHierarchyTests(BaseAPITest):
         self.assertEqual(res.status_code, status.HTTP_201_CREATED, res.data)
 
     def test_fse_cannot_create_a_dealer(self):
-        # FSE (ex-SE) is scoped down to Sales/Attendance/Visits only under
+        # FSE (ex-SE) is scoped down to Sales/Attendance only under
         # the 2026-09 redesign — no direct or derived "shops" create access.
         self.as_role("sr@test.com")
         res = self.client.post(
@@ -650,10 +649,6 @@ class ProductSalesReportTests(BaseAPITest):
             code="WS00001", name="Sanam Enterprise", region="Central-1",
             area="Dhaka North", territory="Chawkbazar", ase=self.ase,
         )
-        self.shop = Shop.objects.create(
-            code="SHP-R1", name="Report Shop", category="Retail", area="Dhaka North",
-            territory="Chawkbazar", owner="O", dealer=self.dealer,
-        )
         self.product = Product.objects.create(
             sku="RPT-001", name="Report Product", category="C", brand="Brand",
             unit_type="PCS", price=Decimal("100.00"), stock=100,
@@ -661,7 +656,7 @@ class ProductSalesReportTests(BaseAPITest):
         import datetime
         today = datetime.date.today().isoformat()
         order = SalesOrder.objects.create(
-            id="INV-RPT", date=today, shop="Report Shop", sr="Imran", items=1,
+            id="INV-RPT", date=today, shop="Sanam Enterprise", sr="Imran", items=1,
             amount=Decimal("3000"), paid=Decimal("3000"), due=Decimal("0"),
             payment="Cash", status="Paid",
         )
@@ -682,6 +677,43 @@ class ProductSalesReportTests(BaseAPITest):
         self.assertEqual(row["mtd"]["RPT-001"]["value"], 3000.0)
         self.assertEqual(row["mtd"]["RPT-001"]["volume"], "30 PCS")
         self.assertEqual(row["ytd"]["RPT-001"]["value"], 3000.0)
+
+    def test_carton_lines_are_counted_in_cartons_not_pieces(self):
+        Product.objects.create(
+            sku="RPT-CTN", name="Carton Product", category="C", brand="Brand",
+            unit_type="Carton", pcs_per_carton=12, price=Decimal("1200.00"), stock=100,
+        )
+        order = SalesOrder.objects.get(id="INV-RPT")
+        # 10 cartons sold + 6 loose pieces given free (a PCS line on a carton product).
+        InvoiceLine.objects.create(order=order, sku="RPT-CTN", name="Carton Product", qty=10, price=Decimal("1200"), unit_type="Carton")
+        InvoiceLine.objects.create(order=order, sku="RPT-CTN", name="Carton Product", qty=6, price=Decimal("0"), unit_type="PCS")
+        self.as_role("admin@test.com")
+        row = self.client.get("/api/reports/product-sales/").data["rows"][0]
+        self.assertEqual(row["mtd"]["RPT-CTN"]["volume"], "10 Carton + 6 PCS")
+        self.assertEqual(row["mtd"]["RPT-CTN"]["value"], 12000.0)
+
+    def test_excel_lists_each_product_once_with_mtd_and_ytd_under_it(self):
+        import io as _io
+        from openpyxl import load_workbook
+        self.as_role("admin@test.com")
+        res = self.client.get("/api/reports/product-sales/?ext=xlsx")
+        ws = load_workbook(_io.BytesIO(b"".join(res.streaming_content) if res.streaming else res.content)).active
+        first = 13  # 12 basic columns, then the product block
+        self.assertEqual(ws.cell(row=1, column=first).value, "Brand Report Product")
+        self.assertEqual(
+            [ws.cell(row=2, column=first + i).value for i in range(4)],
+            ["MTD Sales", None, "YTD Sales", None],
+        )
+        self.assertEqual(
+            [ws.cell(row=3, column=first + i).value for i in range(4)],
+            ["Volume", "Value", "Volume", "Value"],
+        )
+        self.assertEqual(
+            [ws.cell(row=4, column=first + i).value for i in range(4)],
+            ["30 PCS", 3000, "30 PCS", 3000],
+        )
+        product_labels = [c.value for c in ws[1][first - 1:] if c.value]
+        self.assertEqual(product_labels, ["Brand Report Product"])  # appears once, not twice
 
     def test_report_filters_by_region(self):
         self.as_role("admin@test.com")
@@ -707,7 +739,7 @@ class ProductSalesReportTests(BaseAPITest):
 
 class RoleScopeTests(BaseAPITest):
     """The 2026-09 role redesign: DSM/ASM get everything except Accounting
-    and HR; ASE/FSE get only Sales/Attendance/Visits; Administrative
+    and HR; ASE/FSE get only Sales/Attendance; Administrative
     (Accounts & Finance) gets only Accounting+Payments; HR gets only
     Employees+Attendance."""
 
@@ -739,7 +771,7 @@ class RoleScopeTests(BaseAPITest):
                 )
                 self.assertEqual(res.status_code, status.HTTP_403_FORBIDDEN)
 
-    def test_ase_and_fse_are_restricted_to_sales_attendance_visits(self):
+    def test_ase_and_fse_are_restricted_to_sales_attendance(self):
         Product.objects.create(
             sku="SKU-RS1", name="Restricted", category="C", brand="B",
             unit="pc", price=Decimal("10.00"), stock=10,
@@ -756,12 +788,8 @@ class RoleScopeTests(BaseAPITest):
                 "/api/offers/", {"id": "OFR-X", "name": "X", "type": "Discount"}, format="json"
             )
             self.assertEqual(denied_offer.status_code, status.HTTP_403_FORBIDDEN)
-            allowed_visit = self.client.post(
-                "/api/visits/",
-                {"date": "2026-07-18", "time": "09:00", "sr": "X", "shop": "Test Shop", "outcome": "Sale"},
-                format="json",
-            )
-            self.assertEqual(allowed_visit.status_code, status.HTTP_201_CREATED, allowed_visit.data)
+            # The Visits module was removed entirely — its endpoint is gone.
+            self.assertEqual(self.client.get("/api/visits/").status_code, status.HTTP_404_NOT_FOUND)
 
     def test_administrative_cannot_write_sales_or_hr(self):
         self.as_role("accounts@test.com")
@@ -798,7 +826,7 @@ class RoleScopeTests(BaseAPITest):
         self.as_role("hr@test.com")
         res = self.client.post(
             "/api/attendance/",
-            {"id": "SR-HR1", "name": "X", "status": "Present", "visits": 0, "date": "2026-07-18"},
+            {"id": "SR-HR1", "name": "X", "status": "Present", "date": "2026-07-18"},
             format="json",
         )
         self.assertEqual(res.status_code, status.HTTP_201_CREATED, res.data)
@@ -823,13 +851,13 @@ class RowVisibilityTests(BaseAPITest):
         # An unrelated branch: HR has no downline and reports to nobody.
         cls.outsider_email = "hr@test.com"
 
-        Shop.objects.create(
+        Dealer.objects.create(
             code="SHP-VIS1", name="FSE Shop", category="Retail", area="A",
-            territory="T", owner="O", srEmail=fse.email, srName=fse.name,
+            territory="T", owner="O", srEmail=fse.email,
         )
-        Shop.objects.create(
+        Dealer.objects.create(
             code="SHP-VIS2", name="Outsider Shop", category="Retail", area="A",
-            territory="T", owner="O", srEmail=cls.outsider_email, srName="Outsider",
+            territory="T", owner="O", srEmail=cls.outsider_email,
         )
 
     def _shop_codes(self):

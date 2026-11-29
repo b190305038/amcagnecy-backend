@@ -25,13 +25,11 @@ from .models import (
     Region,
     SalesOrder,
     Salesman,
-    Shop,
     ShopCategory,
     ShopReview,
     Target,
     Territory,
     Unit,
-    Visit,
 )
 
 
@@ -64,22 +62,15 @@ class DamageRecordAdmin(admin.ModelAdmin):
 
 @admin.register(Target)
 class TargetAdmin(admin.ModelAdmin):
-    list_display = ("name", "target_value", "shop_visit_target", "honorarium_type", "honorarium_value", "start_date", "end_date", "status")
+    list_display = ("name", "target_value", "honorarium_type", "honorarium_value", "start_date", "end_date", "status")
     list_filter = ("status", "honorarium_type")
     search_fields = ("name", "description")
 
 
-@admin.register(Shop)
-class ShopAdmin(admin.ModelAdmin):
-    list_display = ("code", "name", "area", "territory", "dealer", "due", "sales30d")
-    list_filter = ("category", "area", "territory")
-    search_fields = ("code", "name", "owner")
-
-
 @admin.register(Dealer)
 class DealerAdmin(admin.ModelAdmin):
-    list_display = ("code", "name", "region", "area", "territory", "ase", "contact_number")
-    list_filter = ("region", "area", "territory")
+    list_display = ("code", "name", "region", "area", "territory", "ase", "contact_number", "due", "sales30d")
+    list_filter = ("region", "area", "territory", "category")
     search_fields = ("code", "name", "contact_number", "address")
 
 
@@ -88,7 +79,6 @@ admin.site.register(OfferAccrual)
 admin.site.register(Salesman)
 admin.site.register(Attendance)
 admin.site.register(LedgerEntry)
-admin.site.register(Visit)
 admin.site.register(Payment)
 admin.site.register(CashbackTxn)
 

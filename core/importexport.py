@@ -39,20 +39,31 @@ class Column:
     sample: str = ""  # value used in the sample row
     # Callable returning a list of allowed values, used for the dropdown.
     choices: object = None
+    # Shown in exports for reference (e.g. a related record's name) but never
+    # written back on import.
+    export_only: bool = False
 
 
 @dataclass
 class Spec:
     """Everything the import/export machinery needs for one collection."""
 
-    name: str  # "Outlet, Wholesalers & Dealer"
+    name: str  # "Dealers"
     filename: str  # "shops"
     id_field: str  # primary key column, used to decide insert vs update
     columns: list = field(default_factory=list)
 
     def by_header(self) -> dict:
         """Header text (normalised) -> Column, for reading uploaded files."""
-        return {normalise_header(c.header): c for c in self.columns}
+        mapping = {}
+        for c in self.columns:
+            key = normalise_header(c.header)
+            # Templates downloaded before Outlet was merged into Dealer still
+            # say "Outlet Code"/"Outlets Assigned" — keep importing them.
+            if "dealer" in key:
+                mapping.setdefault(key.replace("dealer", "outlet"), c)
+            mapping[key] = c
+        return mapping
 
     def by_key(self) -> dict:
         return {c.key: c for c in self.columns}
@@ -277,7 +288,7 @@ def parse_upload(upload, spec: Spec) -> tuple[list, list]:
     positions = {}
     for idx, cell in enumerate(headers):
         key = normalise_header(str(cell or "").rstrip("* "))
-        if key in header_map:
+        if key in header_map and not header_map[key].export_only:
             positions[idx] = header_map[key]
 
     if not positions:

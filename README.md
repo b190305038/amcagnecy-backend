@@ -79,7 +79,6 @@ the frontend types exactly.
 | `/api/salesmen/`        | salesmen            | Salesman      |
 | `/api/attendance/`      | attendance          | Attendance    |
 | `/api/ledger/`          | ledger              | LedgerEntry   |
-| `/api/visits/`          | visits              | Visit         |
 | `/api/payments/`        | payments            | Payment       |
 | `/api/cashback-txns/`   | cashbackTxns        | CashbackTxn   |
 | `/api/auth/users/`      | users               | User          |

@@ -13,7 +13,6 @@ from .models import (
     ProductCategory,
     ProductSegment,
     Salesman,
-    Shop,
     ShopCategory,
     Territory,
     Unit,
@@ -262,7 +261,7 @@ SALES_ORDER_SPEC = Spec(
         ),
         Column(
             key="shop",
-            header="Outlet Code",
+            header="Dealer Code",
             required=True,
             help="Code of the outlet/shop.",
             sample="SH-5001",
@@ -375,13 +374,6 @@ ATTENDANCE_SPEC = Spec(
             help="Attendance status.",
             sample="Present",
         ),
-        Column(
-            key="visits",
-            header="Visits",
-            kind="int",
-            help="Number of outlet visits.",
-            sample="5",
-        ),
     ],
 )
 
@@ -410,9 +402,9 @@ PAYMENT_SPEC = Spec(
         ),
         Column(
             key="shop",
-            header="Outlet Code",
+            header="Dealer Code",
             required=True,
-            help="Code of outlet making payment.",
+            help="Code of dealer making payment.",
             sample="SH-5001",
         ),
         Column(
@@ -453,78 +445,6 @@ PAYMENT_SPEC = Spec(
 
 
 # ============================================================================
-# VISITS
-# ============================================================================
-VISIT_SPEC = Spec(
-    name="Outlet Visits",
-    filename="visits",
-    id_field="id",
-    columns=[
-        Column(
-            key="id",
-            header="Visit ID",
-            help="Leave blank for new visits (auto-generated).",
-            sample="",
-        ),
-        Column(
-            key="date",
-            header="Date",
-            kind="date",
-            required=True,
-            help="Visit date (YYYY-MM-DD).",
-            sample="2026-06-15",
-        ),
-        Column(
-            key="sr",
-            header="Sales Officer",
-            choices=_salesman_names(),
-            help="Sales officer name.",
-            sample="Karim Uddin",
-        ),
-        Column(
-            key="shop",
-            header="Outlet Code",
-            required=True,
-            help="Outlet code visited.",
-            sample="SH-5001",
-        ),
-        Column(
-            key="time",
-            header="Time",
-            help="Visit time (HH:MM format).",
-            sample="10:30",
-        ),
-        Column(
-            key="outcome",
-            header="Outcome",
-            choices=lambda: ["Sale", "Follow-up", "No Sale", "Closed", "Not Found"],
-            help="Visit outcome.",
-            sample="Sale",
-        ),
-        Column(
-            key="note",
-            header="Notes",
-            help="Additional notes about the visit.",
-            sample="Discussed new product line",
-        ),
-        Column(
-            key="followup",
-            header="Follow-up Required",
-            choices=lambda: ["Yes", "No"],
-            help="Is follow-up required?",
-            sample="No",
-        ),
-        Column(
-            key="location",
-            header="Location",
-            help="Visit location coordinates or address.",
-            sample="",
-        ),
-    ],
-)
-
-
-# ============================================================================
 # CASHBACK TRANSACTIONS
 # ============================================================================
 CASHBACK_SPEC = Spec(
@@ -548,9 +468,9 @@ CASHBACK_SPEC = Spec(
         ),
         Column(
             key="shop",
-            header="Outlet Code",
+            header="Dealer Code",
             required=True,
-            help="Outlet code.",
+            help="Dealer code.",
             sample="SH-5001",
         ),
         Column(
@@ -643,13 +563,6 @@ TARGET_SPEC = Spec(
             required=True,
             help="Sales target in taka.",
             sample="500000",
-        ),
-        Column(
-            key="shop_visit_target",
-            header="Shop Visit Target",
-            kind="int",
-            help="Target number of shop visits.",
-            sample="100",
         ),
         Column(
             key="start_date",
@@ -791,52 +704,38 @@ EMPLOYEE_SPEC = Spec(
 
 
 # ============================================================================
-# SHOPS / OUTLETS
+# DEALERS (absorbed the old standalone Shop/Outlet model — one CRUD, one
+# import/export template, no separate "Outlet" concept anymore)
 # ============================================================================
-SHOP_SPEC = Spec(
-    name="Outlet, Wholesalers & Dealer",
-    filename="shops",
-    id_field="code",
-    columns=[
-        Column(key="code", header="Outlet Code", help="Leave blank for new outlets — auto-generated.", sample=""),
-        Column(key="name", header="Outlet Name", required=True, help="Trading name.", sample="Rahman Store"),
-        Column(key="category", header="Category", required=True, choices=_active_names(ShopCategory), sample="Retail"),
-        Column(key="area", header="Area", required=True, choices=_active_names(Area), sample="Dhaka North"),
-        Column(key="territory", header="Territory", required=True, choices=_active_names(Territory), sample="Banani"),
-        Column(key="zone", header="Division", help="Optional top-level geography.", sample="Dhaka"),
-        Column(key="district", header="District", help="Optional district.", sample="Dhaka"),
-        Column(key="thana", header="Thana", help="Optional thana / upazila.", sample="Gulshan"),
-        Column(key="owner", header="Owner Name", required=True, help="Account owner.", sample="Abdul Rahman"),
-        Column(key="phone", header="Owner Number", help="Contact number.", sample="01712345678"),
-        Column(key="address", header="Address", help="Street address.", sample="House 42, Road 11, Banani"),
-        Column(key="credit", header="Credit Limit (৳)", kind="number", help="Max credit allowed.", sample="50000"),
-        Column(key="sales30d", header="MTD Sales (৳)", kind="number", sample="0"),
-        Column(key="srName", header="Sales Officer", choices=_salesman_names(), sample="Karim Uddin"),
-        Column(key="srEmail", header="Sales Officer Email", sample="karim@example.com"),
-        Column(key="dealer_id", header="Dealer Code", kind="fk", help="Code of the dealer this outlet trades under (Dealers page).", sample="DLR-0001"),
-    ],
-)
+def _employee_id_nos():
+    from .models import Employee
 
-# ============================================================================
-# DEALERS
-# ============================================================================
-def _salesman_names_as_ids():
-    return lambda: list(Salesman.objects.values_list("id", flat=True)[:60])
+    return lambda: list(Employee.objects.exclude(status="Pending").values_list("id_no", flat=True)[:200])
 
 
 DEALER_SPEC = Spec(
     name="Dealers",
     filename="dealers",
     id_field="code",
+    # Dealer Code, Name, Contact, Address and the assigned ASE/FSE (code +
+    # name) come first; MTD/YTD sales live only in the Reports section.
     columns=[
         Column(key="code", header="Dealer Code", help="Leave blank for new dealers — auto-generated.", sample=""),
         Column(key="name", header="Dealer Name", required=True, help="Trading name of the dealer.", sample="Rahman Distribution"),
+        Column(key="contact_number", header="Contact Number", help="Dealer's contact phone number.", sample="01712345678"),
+        Column(key="address", header="Address", help="Dealer's address.", sample="House 42, Road 11, Uttara"),
+        Column(key="ase_id", header="Assigned (ASE/FSE) Code", kind="fk", choices=_employee_id_nos(), help="Employee ID of whoever covers this dealer. Leave blank if unassigned.", sample="EMP-001"),
+        Column(key="ase__name", header="Assigned (ASE/FSE) Name", export_only=True, help="Filled in automatically from the Assigned (ASE/FSE) Code — not read on import.", sample="Md. Karim"),
+        Column(key="category", header="Category", choices=_active_names(ShopCategory), sample="Retail"),
         Column(key="region", header="Region", choices=_region_names(), help="Region from Settings.", sample="Dhaka"),
         Column(key="area", header="Area", required=True, choices=_active_names(Area), help="Area from Settings.", sample="Dhaka North"),
         Column(key="territory", header="Territory", required=True, choices=_territory_names(), help="Territory from Settings.", sample="Uttara"),
-        Column(key="ase_id", header="ASE Code", kind="fk", choices=_salesman_names_as_ids(), help="ASE's Salesman/Employee ID (e.g. SR-01). Leave blank if unassigned.", sample="SR-01"),
-        Column(key="contact_number", header="Contact Number", help="Dealer's contact phone number.", sample="01712345678"),
-        Column(key="address", header="Address", help="Dealer's address.", sample="House 42, Road 11, Uttara"),
+        Column(key="zone", header="Division", help="Optional top-level geography.", sample="Dhaka"),
+        Column(key="district", header="District", help="Optional district.", sample="Dhaka"),
+        Column(key="thana", header="Thana", help="Optional thana / upazila.", sample="Gulshan"),
+        Column(key="owner", header="Owner Name", help="Account owner.", sample="Abdul Rahman"),
+        Column(key="credit", header="Credit Limit (৳)", kind="number", help="Max credit allowed.", sample="50000"),
+        Column(key="srEmail", header="Assigned Email (auto)", help="Filled in automatically from the Assigned (ASE/FSE) Code.", sample="karim@example.com"),
     ],
 )
 
@@ -855,7 +754,7 @@ SALESMAN_SPEC = Spec(
         Column(key="territory", header="Territory", choices=_active_names(Territory), sample="Banani"),
         Column(key="target", header="Target (৳)", kind="number", help="Sales target.", sample="0"),
         Column(key="achieved", header="Achieved (৳)", kind="number", sample="0"),
-        Column(key="shops", header="Outlets Assigned", kind="int", sample="0"),
+        Column(key="shops", header="Dealers Assigned", kind="int", sample="0"),
         Column(key="commission", header="Commission (৳)", kind="number", sample="0"),
     ],
 )
@@ -870,11 +769,9 @@ SPECS = {
     "sales": SALES_ORDER_SPEC,
     "attendance": ATTENDANCE_SPEC,
     "payments": PAYMENT_SPEC,
-    "visits": VISIT_SPEC,
     "cashback": CASHBACK_SPEC,
     "targets": TARGET_SPEC,
     "employees": EMPLOYEE_SPEC,
-    "shops": SHOP_SPEC,
     "salesmen": SALESMAN_SPEC,
     "dealers": DEALER_SPEC,
 }
@@ -883,18 +780,6 @@ SPECS = {
 # ============================================================================
 # ID GENERATION FUNCTIONS
 # ============================================================================
-def next_shop_code() -> str:
-    """SH-5001, SH-5002 …"""
-    from .models import Shop
-
-    highest = 5000
-    for code in Shop.objects.values_list("code", flat=True):
-        digits = "".join(ch for ch in str(code) if ch.isdigit())
-        if digits:
-            highest = max(highest, int(digits))
-    return f"SH-{highest + 1}"
-
-
 def next_dealer_code() -> str:
     """DLR-0001, DLR-0002 …"""
     from .models import Dealer

@@ -30,26 +30,28 @@ from .views import (
     SalesmanViewSet,
     ShopCategoryViewSet,
     ShopReviewViewSet,
-    ShopViewSet,
     StockEntryViewSet,
     TargetViewSet,
     TerritoryViewSet,
     UnitViewSet,
-    VisitViewSet,
 )
 
 router = DefaultRouter()
 # Endpoint names align with the frontend COLLECTIONS keys in src/lib/store.ts
 router.register("products", ProductViewSet)
 router.register("dealers", DealerViewSet)
-router.register("shops", ShopViewSet)
+# "shops" is the SAME ViewSet/table as "dealers" — Outlet was merged into
+# Dealer, there's no separate Shop model anymore (see migration
+# 0017_remove_shop_retarget_target). Kept as a second route, not removed
+# outright, so every frontend call still hitting /api/shops/ keeps working
+# without having to track down and update every one of them.
+router.register("shops", DealerViewSet, basename="shops")
 router.register("sales", SalesOrderViewSet)
 router.register("offers", OfferViewSet)
 router.register("offer-accruals", OfferAccrualViewSet)
 router.register("salesmen", SalesmanViewSet)
 router.register("attendance", AttendanceViewSet)
 router.register("ledger", LedgerEntryViewSet)
-router.register("visits", VisitViewSet)
 router.register("payments", PaymentViewSet)
 router.register("payouts", PayoutViewSet)
 router.register("cashback-txns", CashbackTxnViewSet)

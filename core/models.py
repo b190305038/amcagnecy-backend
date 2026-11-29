@@ -201,38 +201,6 @@ class Product(models.Model):
         return self.pieces
 
 
-class Shop(models.Model):
-    code = models.CharField(max_length=40, primary_key=True)
-    name = models.CharField(max_length=200)
-    category = models.CharField(max_length=80)
-    area = models.CharField(max_length=120)
-    territory = models.CharField(max_length=120)
-    zone = models.CharField(max_length=120, blank=True, default="")
-    district = models.CharField(max_length=120, blank=True, default="")
-    thana = models.CharField(max_length=120, blank=True, default="")
-    owner = models.CharField(max_length=200)
-    phone = models.CharField(max_length=60, blank=True, default="")
-    address = models.CharField(max_length=400, blank=True, default="")
-    credit = models.DecimalField(**MONEY, default=0)
-    due = models.DecimalField(**MONEY, default=0)
-    sales30d = models.DecimalField(**MONEY, default=0)
-    srEmail = models.CharField(max_length=254, blank=True, default="")
-    srName = models.CharField(max_length=200, blank=True, default="")
-    # The dealer this outlet trades under, for the Region/Area/Territory/ASE
-    # roll-up used by the MTD/YTD product-wise sales report. Optional so an
-    # outlet can exist before it's assigned to a dealer.
-    dealer = models.ForeignKey(
-        "Dealer", related_name="shops", on_delete=models.SET_NULL, null=True, blank=True
-    )
-    createdAt = models.DateTimeField(auto_now_add=True, null=True)
-
-    class Meta:
-        ordering = ["-createdAt", "code"]
-
-    def __str__(self):
-        return f"{self.code} — {self.name}"
-
-
 class Dealer(models.Model):
     """A dealer/distributor account, one level above the individual outlets
     (Shop) it owns. Anchors the Region -> Area -> Territory -> ASE -> Dealer
@@ -261,6 +229,21 @@ class Dealer(models.Model):
     )
     contact_number = models.CharField(max_length=60, blank=True, default="")
     address = models.CharField(max_length=400, blank=True, default="")
+    # --- Absorbed from the removed Shop/Outlet model — Dealer is now the
+    # single place this data lives; a sale/payment is recorded
+    # directly against a dealer, there's no separate "outlet" row anymore. ---
+    category = models.CharField(max_length=80, blank=True, default="")
+    zone = models.CharField(max_length=120, blank=True, default="")
+    district = models.CharField(max_length=120, blank=True, default="")
+    thana = models.CharField(max_length=120, blank=True, default="")
+    owner = models.CharField(max_length=200, blank=True, default="")
+    credit = models.DecimalField(**MONEY, default=0)
+    due = models.DecimalField(**MONEY, default=0)
+    sales30d = models.DecimalField(**MONEY, default=0)
+    # Snapshot of `ase`'s email at the time it was set — hierarchy-based
+    # visibility (core/visibility.py scope_by_email) matches on email, the
+    # same reasoning Shop.srEmail existed for.
+    srEmail = models.CharField(max_length=254, blank=True, default="")
     createdAt = models.DateTimeField(auto_now_add=True, null=True)
 
     class Meta:
@@ -365,6 +348,9 @@ class Offer(models.Model):
     buyQty = models.IntegerField(default=0)
     getQty = models.IntegerField(default=0)
     freeSku = models.CharField(max_length=40, blank=True, default="")
+    # Unit of getQty: "" = the free product's own unit, else Cartons | Pieces
+    # (a carton product can still be given free as loose pieces).
+    freeUnit = models.CharField(max_length=20, blank=True, default="")
 
     class Meta:
         ordering = ["id"]
@@ -436,8 +422,7 @@ class Attendance(models.Model):
     check_out = models.CharField(max_length=20, blank=True, default="")
     # Present | Late Present | Early Out | Absent | On Field | Leave
     status = models.CharField(max_length=40)
-    visits = models.IntegerField(default=0)
-    date = models.CharField(max_length=20, blank=True, default="")
+    date =models.CharField(max_length=20, blank=True, default="")
     inLoc = models.CharField(max_length=200, blank=True, default="")
     outLoc = models.CharField(max_length=200, blank=True, default="")
     # Minutes past shiftStart at check-in (0 when on time) and minutes short of
@@ -467,24 +452,6 @@ class LedgerEntry(models.Model):
 
     def __str__(self):
         return f"{self.date} — {self.account}"
-
-
-class Visit(models.Model):
-    date = models.CharField(max_length=20, blank=True, default="")  # ISO date string
-    time = models.CharField(max_length=20)
-    srId = models.CharField(max_length=40, blank=True, default="")
-    sr = models.CharField(max_length=200)
-    shop = models.CharField(max_length=200)
-    outcome = models.CharField(max_length=120)
-    note = models.CharField(max_length=400, blank=True, default="")
-    followup = models.CharField(max_length=40, blank=True, default="")
-    location = models.CharField(max_length=200, blank=True, default="")  # GPS coords
-
-    class Meta:
-        ordering = ["-date", "-id"]
-
-    def __str__(self):
-        return f"{self.sr} @ {self.shop}"
 
 
 class Payment(models.Model):
@@ -582,14 +549,13 @@ class Target(models.Model):
     employee = models.ForeignKey(
         "Employee", on_delete=models.SET_NULL, null=True, blank=True, related_name="targets"
     )
-    # Optional: scopes this campaign to one specific outlet instead of (or in
-    # addition to) the employee above — an outlet-wise target rather than a
-    # sales-team target.
+    # Optional: scopes this campaign to one specific dealer instead of (or in
+    # addition to) the employee above — a dealer-wise target rather than a
+    # sales-team target. (Was a Shop FK before Outlet was merged into Dealer.)
     shop = models.ForeignKey(
-        "Shop", on_delete=models.SET_NULL, null=True, blank=True, related_name="targets"
+        "Dealer", on_delete=models.SET_NULL, null=True, blank=True, related_name="targets"
     )
     target_value = models.DecimalField(max_digits=16, decimal_places=2)
-    shop_visit_target = models.IntegerField(default=0)
     honorarium_type = models.CharField(max_length=10, choices=HONORARIUM_TYPE_CHOICES, default="Amount")
     honorarium_value = models.CharField(max_length=200)
     start_date = models.CharField(max_length=20)
@@ -750,13 +716,14 @@ class Employee(AbstractBaseUser, PermissionsMixin):
         # row and every one of those code comparisons; not worth the churn
         # for a label change. See roleLabel() in the frontend's lib/auth.tsx.
         ("Manager", "Super Admin"),
-        ("DSM", "Divisional Sales Manager"),
+        ("DSM", "Regional Sales Manager"),
         ("ASM", "Area Sales Manager"),
         ("ASE", "Area Sales Executive"),
         ("FSE", "Field Sales Executive"),
         ("Support Staff", "Support Staff"),
         ("Administrative", "Administrative"),
         ("Accountant", "Accountant"),
+        ("Warehouse", "Warehouse"),
         ("HR", "HR & Admin"),
     ]
 

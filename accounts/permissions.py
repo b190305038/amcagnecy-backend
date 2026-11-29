@@ -42,14 +42,14 @@ from rest_framework.permissions import SAFE_METHODS, BasePermission
 # Manager keeps it via the "*" wildcard.
 _ALL_EXCEPT_ACCOUNTING_AND_HR = [
     "products", "targets", "shops", "sales", "offers", "offer-accruals",
-    "attendance", "visits", "payments", "cashback",
+    "attendance", "payments", "cashback",
 ]
 
 # Area Sales Executive / Field Sales Executive: place orders, check
-# in/out, log outlet visits — nothing else. No direct Products/Shops
+# in/out — nothing else. No direct Products/Shops
 # access, so no stock or pricing visibility; the stock/due/sales30d
 # side effects of completing a sale still work via DERIVED below.
-_FIELD_SALES = {"write": ["sales", "attendance", "visits"], "delete": []}
+_FIELD_SALES = {"write": ["sales", "attendance"], "delete": []}
 
 PERMS = {
     "Manager": {"write": ["*"], "delete": ["*"]},
@@ -72,6 +72,13 @@ PERMS = {
     # CashbackTxnViewSet/PayoutViewSet/OfferAccrualViewSet in core/views.py.
     # Deliberately NOT Super Admin — no HR, Settings, or sales-floor writes.
     "Accountant": {"write": ["accounting", "payments"], "delete": ["accounting"]},
+    # Warehouse: logs physical stock movement (restock/damage entries, both
+    # under the "products" module) and views stock reports/Product &
+    # Stock — reads are always open regardless of role (see
+    # RoleModulePermission.has_permission), so no extra grant is needed for
+    # viewing reports. No delete — write-off/correction stays Manager/
+    # DSM/ASM/Support Staff's call, not Warehouse's own.
+    "Warehouse": {"write": ["products"], "delete": []},
     # HR & Admin: Employee Directory + Attendance only.
     "HR": {"write": ["hr", "attendance"], "delete": ["hr"]},
 }
