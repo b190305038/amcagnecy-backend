@@ -14,6 +14,7 @@ from .models import (
     CompanySettings,
     DamageRecord,
     Dealer,
+    DigitalSignature,
     Employee,
     EmployeePunishment,
     EmployeeReward,
@@ -75,16 +76,32 @@ class InvoiceLineSerializer(serializers.ModelSerializer):
         fields = ["sku", "name", "qty", "price", "unit_type"]
 
 
+def _signature_payload(sig):
+    if sig is None:
+        return None
+    return {"id": sig.id, "name": sig.name, "designation": sig.designation, "image": sig.image}
+
+
 class SalesOrderSerializer(serializers.ModelSerializer):
     lines = InvoiceLineSerializer(many=True, required=False)
+    # The signature printed on the invoice: the one chosen at confirmation.
+    signatureInfo = serializers.SerializerMethodField()
 
     class Meta:
         model = SalesOrder
         fields = "__all__"
-        # Minted by the model on save. Exposed so the app can build the QR link,
-        # but never accepted from a client — otherwise anyone could set a known
-        # token on someone else's invoice.
-        read_only_fields = ["publicToken"]
+        # publicToken: minted by the model, never accepted from a client.
+        # stage & its audit fields: changed ONLY through
+        # POST /api/sales/<id>/transition/ — that endpoint is where the role
+        # checks and the one-time stock deduction live, so a plain PATCH
+        # can't skip them (e.g. jump Pending -> Delivered without deducting).
+        read_only_fields = [
+            "publicToken", "stage", "stockDeducted", "confirmedDate", "confirmedBy",
+            "dispatchedDate", "dispatchedBy", "cancelledDate", "signature",
+        ]
+
+    def get_signatureInfo(self, obj):
+        return _signature_payload(obj.signature)
 
     def validate(self, attrs):
         """Rules that apply only when a *new* order is being raised (not on
@@ -95,13 +112,19 @@ class SalesOrderSerializer(serializers.ModelSerializer):
            sale, whether it's placing one for itself or someone else raising
            one on its behalf. Applies even to Manager.
         2. Morning cutoff — sales may only be entered from the shift start
-           time onward (CompanySettings.shiftStart). Manager is exempt.
+           time onward (CompanySettings.shiftStart). Approvers are exempt.
         3. Hierarchy — a DSM/ASM/ASE/FSE may only raise an order for
            themselves or for an Employee in their own downline
            (reports_to chain). Orders attributed to a name/email that isn't
            a linked Employee login (legacy Salesman-only entries) pass
            through unchanged — there's no hierarchy to check them against.
+        4. Stock — every line must fit in on-hand stock minus what other
+           Pending orders have already reserved (no overselling).
         """
+        from accounts.permissions import APPROVERS
+
+        from .stock import pieces_by_sku, reserved_pieces, stock_pieces, format_pieces
+
         request = self.context.get("request")
         user = getattr(request, "user", None) if request else None
         if self.instance is None and user is not None and getattr(user, "is_authenticated", False):
@@ -112,7 +135,7 @@ class SalesOrderSerializer(serializers.ModelSerializer):
                     {"srEmail": f"{target.name} hasn't been activated yet — an Admin needs to approve them first."}
                 )
 
-            if user.role != "Manager":
+            if user.role not in APPROVERS:
                 company = CompanySettings.load()
                 now = timezone.localtime(timezone.now()).strftime("%H:%M")
                 if now < company.shiftStart:
@@ -127,20 +150,32 @@ class SalesOrderSerializer(serializers.ModelSerializer):
                             {"srEmail": "You may only record sales for yourself or employees who report to you."}
                         )
 
-        # Confirm Delivery — Super Admin only. Whoever may place a sale could
-        # otherwise also close out its own delivery (and, since quantities
-        # became editable there, adjust the invoice total) — a financial-close
-        # action, not a sales-floor one. Only gate the actual transition, not
-        # every edit to an already-confirmed order (e.g. a later payment PATCH).
-        if self.instance is not None and attrs.get("stage") == "Confirmed" and self.instance.stage != "Confirmed":
-            if user is None or not getattr(user, "is_authenticated", False) or user.role != "Manager":
-                raise serializers.ValidationError(
-                    {"stage": "Only a Super Admin may confirm delivery on an order."}
-                )
+        if self.instance is None:
+            lines = attrs.get("lines") or []
+            products = {p.sku: p for p in Product.objects.filter(sku__in={l.get("sku") for l in lines})}
+            wanted = pieces_by_sku(lines, products)
+            reserved = reserved_pieces()
+            problems = []
+            for sku, pcs in wanted.items():
+                product = products.get(sku)
+                if product is None:
+                    continue  # legacy/free-text line — nothing to check against
+                available = stock_pieces(product) - reserved.get(sku, 0)
+                if pcs > available:
+                    problems.append(
+                        f"{product.name}: ordered {format_pieces(product, pcs)}, "
+                        f"available {format_pieces(product, max(0, available))}"
+                    )
+            if problems:
+                raise serializers.ValidationError({"lines": ["Not enough stock — " + "; ".join(problems)]})
         return attrs
 
     def create(self, validated_data):
         lines = validated_data.pop("lines", [])
+        # A new order always starts Pending with nothing deducted — its
+        # stock is only reserved until an approver confirms it.
+        validated_data["stage"] = "Pending"
+        validated_data["stockDeducted"] = False
         order = SalesOrder.objects.create(**validated_data)
         for line in lines:
             InvoiceLine.objects.create(order=order, **line)
@@ -156,6 +191,55 @@ class SalesOrderSerializer(serializers.ModelSerializer):
             for line in lines:
                 InvoiceLine.objects.create(order=instance, **line)
         return instance
+
+
+class WarehouseOrderSerializer(serializers.ModelSerializer):
+    """What a Warehouse login sees of an order: who/where/what/how many — no
+    prices, totals, payments or any other sales information."""
+
+    lines = serializers.SerializerMethodField()
+    address = serializers.SerializerMethodField()
+    contact = serializers.SerializerMethodField()
+
+    class Meta:
+        model = SalesOrder
+        fields = [
+            "id", "date", "shop", "sr", "items", "stage", "lines", "address", "contact",
+            "confirmedDate", "confirmedBy", "dispatchedDate", "dispatchedBy", "deliveredDate",
+        ]
+        read_only_fields = fields
+
+    def get_lines(self, obj):
+        return [{"sku": l.sku, "name": l.name, "qty": l.qty, "unit_type": l.unit_type, "free": l.price == 0} for l in obj.lines.all()]
+
+    def _dealer(self, obj):
+        cache = self.context.setdefault("_dealers", {})
+        if obj.shop not in cache:
+            cache[obj.shop] = Dealer.objects.filter(name=obj.shop).first()
+        return cache[obj.shop]
+
+    def get_address(self, obj):
+        d = self._dealer(obj)
+        return d.address if d else ""
+
+    def get_contact(self, obj):
+        d = self._dealer(obj)
+        return d.contact_number if d else ""
+
+
+class DigitalSignatureSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = DigitalSignature
+        fields = ["id", "name", "designation", "image", "is_default", "active", "createdAt"]
+        read_only_fields = ["createdAt"]
+
+    def validate_image(self, value):
+        value = value or ""
+        if value and not value.startswith(("data:image/png", "data:image/jpeg", "data:image/jpg")):
+            raise serializers.ValidationError("Upload a PNG or JPG image.")
+        if len(value) > 2_000_000:
+            raise serializers.ValidationError("Signature image is too large (max ~1.5 MB).")
+        return value
 
 
 class OfferSerializer(serializers.ModelSerializer):
@@ -348,7 +432,7 @@ class ShopCategorySerializer(serializers.ModelSerializer):
 class RegionSerializer(serializers.ModelSerializer):
     class Meta:
         model = Region
-        fields = ["id", "name", "active"]
+        fields = ["id", "name", "code", "active"]
 
 
 class AreaSerializer(serializers.ModelSerializer):
@@ -396,17 +480,22 @@ class DealerSerializer(serializers.ModelSerializer):
     ase_name = serializers.CharField(source="ase.name", read_only=True, default="")
     area_code = serializers.SerializerMethodField()
     territory_code = serializers.SerializerMethodField()
+    region_code = serializers.SerializerMethodField()
 
     class Meta:
         model = Dealer
         fields = [
-            "code", "name", "region", "area", "area_code", "territory", "territory_code",
+            "code", "name", "region", "region_code", "area", "area_code", "territory", "territory_code",
             "ase", "ase_name", "contact_number", "address", "createdAt",
             # Absorbed from the removed Shop/Outlet model:
             "category", "zone", "district", "thana", "owner",
             "credit", "due", "sales30d", "srEmail",
         ]
         read_only_fields = ["createdAt"]
+
+    def get_region_code(self, obj):
+        region = Region.objects.filter(name=obj.region).first()
+        return region.code if region else ""
 
     def get_area_code(self, obj):
         area = Area.objects.filter(name=obj.area).first()
@@ -599,7 +688,7 @@ class EmployeeSerializer(serializers.ModelSerializer):
         request = self.context.get("request")
         user = getattr(request, "user", None) if request else None
         is_self = user is not None and getattr(user, "pk", None) == instance.pk
-        if user is not None and (is_self or user.role in ("Manager", "HR")):
+        if user is not None and (is_self or user.role in ("Manager", "Admin", "HR")):
             return data
         for field in self._SENSITIVE_FIELDS:
             data.pop(field, None)

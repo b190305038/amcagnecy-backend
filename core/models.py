@@ -89,7 +89,8 @@ class ExpenseHead(MasterListEntry):
 class Region(MasterListEntry):
     """Top of the sales geography hierarchy: Region -> Area -> Territory."""
 
-    pass
+    # Business code used by the Dealer Excel import/export (Region Code).
+    code = models.CharField(max_length=40, blank=True, default="")
 
 
 class Area(MasterListEntry):
@@ -160,6 +161,30 @@ class CompanySettings(models.Model):
     def load(cls):
         obj, _ = cls.objects.get_or_create(pk=1)
         return obj
+
+
+class DigitalSignature(models.Model):
+    """A signer whose signature image can be printed on invoices. Managed by
+    Super Admin only (module "signatures")."""
+
+    name = models.CharField(max_length=200)
+    designation = models.CharField(max_length=200, blank=True, default="")
+    image = models.TextField(blank=True, default="")  # PNG/JPG data URL
+    is_default = models.BooleanField(default=False)
+    active = models.BooleanField(default=True)
+    createdAt = models.DateTimeField(auto_now_add=True, null=True)
+
+    class Meta:
+        ordering = ["-is_default", "name"]
+
+    def __str__(self):
+        return f"{self.name} ({self.designation})" if self.designation else self.name
+
+    def save(self, *args, **kwargs):
+        super().save(*args, **kwargs)
+        # Exactly one default at a time.
+        if self.is_default:
+            DigitalSignature.objects.exclude(pk=self.pk).filter(is_default=True).update(is_default=False)
 
 
 class Product(models.Model):
@@ -267,10 +292,33 @@ class SalesOrder(models.Model):
     status = models.CharField(max_length=40)  # Paid | Due | Partial
     bkashTxn = models.CharField(max_length=80, blank=True, default="")
     offer = models.CharField(max_length=200, blank=True, default="")
-    # Order lifecycle: an order is placed as "Pending" (delivery usually next day)
-    # and becomes "Confirmed" once delivered and payment info is captured.
-    stage = models.CharField(max_length=20, default="Pending")  # Pending | Confirmed
-    deliveredDate = models.CharField(max_length=20, blank=True, default="")  # ISO date, set on confirm
+    # Order lifecycle (see SalesOrderViewSet.transition):
+    #   Pending    -> placed; stock is only RESERVED (not deducted)
+    #   Confirmed  -> approved by Super Admin / Admin / Manager; stock deducted
+    #                 once (paid + free lines); now visible to Warehouse
+    #   Dispatched -> Warehouse marks goods as left the warehouse
+    #   Delivered  -> delivery + payment captured (Confirm Delivery)
+    #   Cancelled  -> reservation released / deducted stock restored
+    stage = models.CharField(max_length=20, default="Pending")
+    deliveredDate = models.CharField(max_length=20, blank=True, default="")  # ISO date, set on delivery
+    confirmedDate = models.CharField(max_length=20, blank=True, default="")
+    confirmedBy = models.CharField(max_length=200, blank=True, default="")
+    dispatchedDate = models.CharField(max_length=20, blank=True, default="")
+    dispatchedBy = models.CharField(max_length=200, blank=True, default="")
+    cancelledDate = models.CharField(max_length=20, blank=True, default="")
+    # True once this order's quantities have been taken out of Product stock.
+    # The single guard that makes "deduct only once" hold no matter how many
+    # times a transition is retried.
+    stockDeducted = models.BooleanField(default=False)
+    # The extra (manual) discount as entered: "percent" or "fixed" (৳) plus
+    # the entered value. The resulting taka amount is already inside
+    # `discount`; these only let the invoice print "Discount (5%)".
+    extraDiscountType = models.CharField(max_length=10, blank=True, default="")
+    extraDiscountValue = models.DecimalField(**MONEY, default=0)
+    # Signature printed on the invoice, chosen by whoever confirmed it.
+    signature = models.ForeignKey(
+        "DigitalSignature", related_name="orders", on_delete=models.SET_NULL, null=True, blank=True
+    )
     # Capability token for the printed QR code. Generated once, never rotated,
     # so a reprint of the same invoice keeps working.
     publicToken = models.CharField(max_length=64, blank=True, default="", db_index=True)
@@ -716,7 +764,11 @@ class Employee(AbstractBaseUser, PermissionsMixin):
         # row and every one of those code comparisons; not worth the churn
         # for a label change. See roleLabel() in the frontend's lib/auth.tsx.
         ("Manager", "Super Admin"),
-        ("DSM", "Regional Sales Manager"),
+        ("Admin", "Admin"),
+        # Stored as "Sales Manager" so it can never collide with the legacy
+        # "Manager" value (= Super Admin); shown as "Manager" in the UI.
+        ("Sales Manager", "Manager"),
+        ("DSM", "Divisional Sales Manager"),
         ("ASM", "Area Sales Manager"),
         ("ASE", "Area Sales Executive"),
         ("FSE", "Field Sales Executive"),

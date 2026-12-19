@@ -112,7 +112,7 @@ def build_report(
     query_start = min(year_start, month_start)
     lines = InvoiceLine.objects.filter(
         order__date__gte=query_start, order__date__lte=as_of_iso
-    ).values("sku", "qty", "price", "unit_type", "order__shop", "order__date", "order__sr")
+    ).exclude(order__stage="Cancelled").values("sku", "qty", "price", "unit_type", "order__shop", "order__date", "order__sr")
     by_sku = {p.sku: p for p in products}
 
     # dealer_code -> sku -> {mtd_qty, mtd_val, ytd_qty, ytd_val}

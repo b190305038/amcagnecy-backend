@@ -10,10 +10,10 @@ from django.utils import timezone
 from rest_framework import status, viewsets
 from rest_framework.decorators import action, api_view, permission_classes
 from rest_framework.parsers import FormParser, MultiPartParser
-from rest_framework.permissions import SAFE_METHODS, AllowAny
+from rest_framework.permissions import SAFE_METHODS, AllowAny, IsAuthenticated
 from rest_framework.response import Response
 
-from accounts.permissions import RoleModulePermission
+from accounts.permissions import APPROVERS, RoleModulePermission
 
 from . import visibility
 from .importexport import XLSX_CONTENT_TYPE, build_csv, build_xlsx, parse_upload
@@ -43,6 +43,7 @@ from .models import (
     CompanySettings,
     DamageRecord,
     Dealer,
+    DigitalSignature,
     Employee,
     EmployeePunishment,
     EmployeeReward,
@@ -75,7 +76,9 @@ from .serializers import (
     CompanySettingsSerializer,
     DamageRecordSerializer,
     DealerSerializer,
+    DigitalSignatureSerializer,
     StockEntrySerializer,
+    WarehouseOrderSerializer,
     EmployeePunishmentSerializer,
     EmployeeRewardSerializer,
     EmployeeSerializer,
@@ -171,7 +174,9 @@ class ImportExportMixin:
         spec = self._spec()
         fmt = self._format(request)
         queryset = self.filter_queryset(self.get_queryset())
-        rows = list(queryset.values(*[c.key for c in spec.columns]))
+        rows = list(queryset.values(*spec.db_keys()))
+        if callable(spec.fill_export):
+            spec.fill_export(rows)
         payload = (
             build_csv(spec, rows, template=False)
             if fmt == "csv"
@@ -212,6 +217,10 @@ class ImportExportMixin:
             for index, row in enumerate(rows, start=1):
                 key = str(row.get(spec.id_field) or "").strip()
                 try:
+                    if callable(spec.clean_row):
+                        row = spec.clean_row(row)
+                    for vkey in spec.virtual_keys():
+                        row.pop(vkey, None)
                     if key and model.objects.filter(**{spec.id_field: key}).exists():
                         payload = {k: v for k, v in row.items() if k != spec.id_field}
                         model.objects.filter(**{spec.id_field: key}).update(**payload)
@@ -314,21 +323,278 @@ class TargetViewSet(ImportExportMixin, BaseViewSet):
         return Response(rows)
 
 
+#: stage -> (stages it may be reached from, roles allowed to move it there)
+TRANSITIONS = {
+    "Confirmed": ({"Pending"}, APPROVERS),
+    "Dispatched": ({"Confirmed"}, APPROVERS | {"Warehouse"}),
+    "Delivered": ({"Dispatched"}, APPROVERS),
+    "Cancelled": ({"Pending", "Confirmed", "Dispatched"}, APPROVERS),
+}
+
+#: Stages a Warehouse login may see — never Pending (unapproved) or Cancelled.
+WAREHOUSE_STAGES = ["Confirmed", "Dispatched", "Delivered"]
+
+
 class SalesOrderViewSet(ImportExportMixin, BaseViewSet):
     module = "sales"
-    queryset = SalesOrder.objects.prefetch_related("lines").all()
+    queryset = SalesOrder.objects.prefetch_related("lines").select_related("signature").all()
     serializer_class = SalesOrderSerializer
     search_fields = ["id", "shop", "sr", "bkashTxn", "offer"]
-    filterset_fields = ["shop", "sr", "srEmail", "payment", "status", "offer", "date"]
+    filterset_fields = ["shop", "sr", "srEmail", "payment", "status", "offer", "date", "stage"]
     ordering_fields = ["date", "amount", "id"]
     spec = SALES_ORDER_SPEC
 
+    def _is_warehouse(self):
+        user = self.request.user
+        return bool(user and user.is_authenticated and user.role == "Warehouse")
+
     def get_queryset(self):
+        if self._is_warehouse():
+            # Approved orders only, company-wide (Warehouse has no downline).
+            return super().get_queryset().filter(stage__in=WAREHOUSE_STAGES)
         # Accountant needs every sale for financial reports (income), not
         # just a downline's — they aren't part of the sales hierarchy at all.
         return visibility.scope_by_email(
-            super().get_queryset(), self.request.user, "srEmail", full_roles={"Manager", "Accountant"}
+            super().get_queryset(), self.request.user, "srEmail", full_roles=visibility.EVERYTHING | {"Accountant"}
         )
+
+    def get_serializer_class(self):
+        if self._is_warehouse():
+            return WarehouseOrderSerializer
+        return super().get_serializer_class()
+
+    def get_permissions(self):
+        # transition/hierarchy do their own role checks (Warehouse may
+        # dispatch without any "sales" write grant).
+        if self.action in ("transition", "hierarchy", "reservations"):
+            return [IsAuthenticated()]
+        return super().get_permissions()
+
+    # -- stock reservation -------------------------------------------------
+    @action(detail=False, methods=["get"])
+    def reservations(self, request):
+        """{sku: pieces} reserved by Pending orders — New Order subtracts this
+        from on-hand stock so two pending orders can't promise the same goods."""
+        from .stock import reserved_pieces
+
+        return Response(reserved_pieces())
+
+    # -- lifecycle -----------------------------------------------------------
+    @action(detail=True, methods=["post"])
+    def transition(self, request, pk=None):
+        """Move an order along Pending -> Confirmed -> Dispatched -> Delivered
+        (or -> Cancelled). The only way `stage` changes (it is read-only on
+        the serializer). Stock is deducted exactly once, at Confirmed, and
+        put back on Cancelled."""
+        from .stock import apply_piece_delta, format_pieces, pieces_by_sku, stock_pieces
+
+        target = str(request.data.get("to") or "").strip()
+        if target not in TRANSITIONS:
+            return Response({"detail": f"Unknown stage '{target}'."}, status=status.HTTP_400_BAD_REQUEST)
+        from_stages, roles = TRANSITIONS[target]
+        user = request.user
+        if user.role not in roles:
+            return Response(
+                {"detail": f"Your role may not mark an order as {target}."}, status=status.HTTP_403_FORBIDDEN
+            )
+        self.get_object()  # 404 when the order is outside this user's scope
+        today = timezone.localdate().isoformat()
+
+        with transaction.atomic():
+            order = SalesOrder.objects.select_for_update().get(pk=pk)
+            if order.stage not in from_stages:
+                return Response(
+                    {"detail": f"{order.id} is {order.stage}; it can't be moved to {target}."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            lines = list(order.lines.all())
+            products = {
+                p.sku: p for p in Product.objects.select_for_update().filter(sku__in={l.sku for l in lines})
+            }
+
+            if target == "Confirmed":
+                if not order.stockDeducted:
+                    needed = pieces_by_sku(lines, products)
+                    short = [
+                        f"{products[sku].name}: needs {format_pieces(products[sku], pcs)}, "
+                        f"on hand {format_pieces(products[sku], stock_pieces(products[sku]))}"
+                        for sku, pcs in needed.items()
+                        if sku in products and pcs > stock_pieces(products[sku])
+                    ]
+                    if short:
+                        return Response(
+                            {"detail": "Not enough stock to confirm — " + "; ".join(short)},
+                            status=status.HTTP_400_BAD_REQUEST,
+                        )
+                    for sku, pcs in needed.items():
+                        if sku in products:
+                            apply_piece_delta(products[sku], -pcs)
+                    order.stockDeducted = True
+                sig_id = request.data.get("signature")
+                sig = None
+                if sig_id:
+                    sig = DigitalSignature.objects.filter(pk=sig_id, active=True).first()
+                    if sig is None:
+                        return Response({"detail": "Selected signature not found."}, status=status.HTTP_400_BAD_REQUEST)
+                else:
+                    sig = DigitalSignature.objects.filter(active=True, is_default=True).first()
+                order.signature = sig
+                order.confirmedDate = today
+                order.confirmedBy = user.name
+            elif target == "Dispatched":
+                order.dispatchedDate = today
+                order.dispatchedBy = user.name
+            elif target == "Delivered":
+                order.deliveredDate = today
+                if request.data.get("payment"):
+                    order.payment = str(request.data["payment"])[:40]
+            elif target == "Cancelled":
+                if order.stockDeducted:
+                    for sku, pcs in pieces_by_sku(lines, products).items():
+                        if sku in products:
+                            apply_piece_delta(products[sku], pcs)
+                    order.stockDeducted = False
+                # Undo what placing the order posted: dealer balance, the
+                # receivable/revenue pair, and cashback earned on it.
+                paid = sum((p.amount for p in Payment.objects.filter(invoiceId=order.id)), Decimal("0"))
+                outstanding = max(Decimal("0"), Decimal(order.amount or 0) - paid)
+                dealer = Dealer.objects.select_for_update().filter(name=order.shop).first()
+                if dealer is not None:
+                    dealer.due = max(Decimal("0"), Decimal(dealer.due or 0) - outstanding)
+                    dealer.sales30d = max(Decimal("0"), Decimal(dealer.sales30d or 0) - Decimal(order.amount or 0))
+                    dealer.save(update_fields=["due", "sales30d"])
+                if order.amount:
+                    LedgerEntry.objects.create(
+                        date=today, account="Sales Revenue", debit=order.amount, credit=0,
+                        type="Income", ref=f"{order.id} (cancelled)",
+                    )
+                    LedgerEntry.objects.create(
+                        date=today, account="Accounts Receivable", debit=0, credit=order.amount,
+                        type="Asset", ref=f"{order.id} (cancelled)",
+                    )
+                CashbackTxn.objects.filter(invoiceId=order.id, type="Earned").delete()
+                order.cancelledDate = today
+            order.stage = target
+            order.save()
+
+        order.refresh_from_db()
+        return Response(self.get_serializer(order).data)
+
+    # -- hierarchical sales -----------------------------------------------
+    @action(detail=False, methods=["get"])
+    def hierarchy(self, request):
+        """Sales roll-up down the reporting tree, for a date range.
+
+        ?root=<id_no> drills into one person (must be the caller, someone in
+        their downline, or anyone for Super Admin/Admin/Manager). Without it,
+        company-wide roles start at the DSM list; everyone else at themselves.
+        Sales = every non-cancelled invoice whose srEmail is that person
+        (own) plus all of their downline's (team). Returns the root, its
+        direct reports and the root's own invoices."""
+        from django.db.models import Count, Sum
+
+        user = request.user
+        if user.role in visibility.NO_SALES_DATA:
+            return Response({"detail": "Not available for your role."}, status=status.HTTP_403_FORBIDDEN)
+        d_from = (request.query_params.get("from") or "").strip()
+        d_to = (request.query_params.get("to") or "").strip()
+        root_id = (request.query_params.get("root") or "").strip()
+
+        employees = {e.id_no: e for e in Employee.objects.exclude(status="Pending")}
+        children = defaultdict(list)
+        for e in employees.values():
+            if e.reports_to_id in employees:
+                children[e.reports_to_id].append(e.id_no)
+
+        full = user.role in visibility.EVERYTHING
+        allowed = set(employees) if full else {user.id_no} | {e.id_no for e in user.downline()}
+
+        orders = SalesOrder.objects.exclude(stage="Cancelled")
+        if d_from:
+            orders = orders.filter(date__gte=d_from)
+        if d_to:
+            orders = orders.filter(date__lte=d_to)
+        own = {
+            r["srEmail"]: (r["total"] or Decimal("0"), r["n"])
+            for r in orders.values("srEmail").annotate(total=Sum("amount"), n=Count("id"))
+        }
+
+        memo = {}
+
+        def team(id_no, seen=None):
+            if id_no in memo:
+                return memo[id_no]
+            seen = (seen or set()) | {id_no}
+            e = employees[id_no]
+            total, n = own.get(e.email, (Decimal("0"), 0))
+            for c in children.get(id_no, []):
+                if c in seen:
+                    continue
+                ct, cn = team(c, seen)
+                total += ct
+                n += cn
+            memo[id_no] = (total, n)
+            return memo[id_no]
+
+        def node(id_no):
+            e = employees[id_no]
+            o_total, o_n = own.get(e.email, (Decimal("0"), 0))
+            t_total, t_n = team(id_no)
+            counts = defaultdict(int)
+            for c in children.get(id_no, []):
+                counts[employees[c].designation] += 1
+            return {
+                "id_no": e.id_no, "name": e.name, "email": e.email, "designation": e.designation,
+                "reports_to": e.reports_to_id,
+                "own_sales": o_total, "own_count": o_n,
+                "team_sales": t_total, "team_count": t_n,
+                "child_count": len(children.get(id_no, [])),
+                "child_designations": dict(counts),
+            }
+
+        if root_id:
+            if root_id not in employees:
+                return Response({"detail": "Employee not found."}, status=status.HTTP_404_NOT_FOUND)
+            if root_id not in allowed:
+                return Response({"detail": "That employee is outside your team."}, status=status.HTTP_403_FORBIDDEN)
+        elif not full:
+            root_id = user.id_no
+
+        if root_id:
+            root = node(root_id)
+            kids = [node(c) for c in children.get(root_id, []) if c in allowed]
+            invoices = [
+                {"id": o.id, "date": o.date, "shop": o.shop, "items": o.items, "amount": o.amount, "stage": o.stage}
+                for o in orders.filter(srEmail=employees[root_id].email).order_by("-date", "-id")[:500]
+            ]
+            # Breadcrumb from the highest level this user may see down to root.
+            path = []
+            cur = employees.get(root_id)
+            while cur is not None and cur.id_no in allowed:
+                path.insert(0, {"id_no": cur.id_no, "name": cur.name, "designation": cur.designation})
+                if not full and cur.id_no == user.id_no:
+                    break
+                cur = employees.get(cur.reports_to_id) if cur.reports_to_id else None
+        else:
+            root = None
+            kids = [node(i) for i, e in employees.items() if e.designation == "DSM"]
+            invoices = []
+            path = []
+        kids.sort(key=lambda r: (-r["team_sales"], r["name"]))
+        return Response({"root": root, "children": kids, "invoices": invoices, "path": path, "full": full})
+
+
+class DigitalSignatureViewSet(BaseViewSet):
+    """Signatures printed on invoices. Reads are open to every signed-in user
+    (the invoice view needs them); writes need module "signatures", which
+    only Super Admin's "*" grant covers."""
+
+    module = "signatures"
+    queryset = DigitalSignature.objects.all()
+    serializer_class = DigitalSignatureSerializer
+    search_fields = ["name", "designation"]
+    ordering_fields = ["name", "createdAt"]
+    pagination_class = None
 
 
 class OfferViewSet(ImportExportMixin, BaseViewSet):
@@ -355,7 +621,7 @@ class OfferAccrualViewSet(BaseViewSet):
         # Offer liability (unpaid cashback/reward accruals) is a financial
         # figure Accountant needs company-wide for financial reports.
         return visibility.scope_by_shop(
-            super().get_queryset(), self.request.user, full_roles={"Manager", "Accountant"}
+            super().get_queryset(), self.request.user, full_roles=visibility.EVERYTHING | {"Accountant"}
         )
 
 
@@ -408,7 +674,7 @@ class AttendanceViewSet(ImportExportMixin, BaseViewSet):
         # attendance.tsx — HR was explicitly given this earlier); everyone
         # else gets self + their downline.
         return visibility.scope_by_email(
-            super().get_queryset(), self.request.user, "email", full_roles={"Manager", "HR"}
+            super().get_queryset(), self.request.user, "email", full_roles=visibility.EVERYTHING | {"HR"}
         )
 
     @action(detail=False, methods=["post"], url_path="check-in")
@@ -467,7 +733,7 @@ class LedgerEntryViewSet(BaseViewSet):
         # Manager/Administrative/Accountant only, full stop, not downline-scoped.
         qs = super().get_queryset()
         user = self.request.user
-        if not user or not user.is_authenticated or user.role not in {"Manager", "Administrative", "Accountant"}:
+        if not user or not user.is_authenticated or user.role not in visibility.FINANCE:
             return qs.none()
         return qs
 
@@ -484,7 +750,7 @@ class PaymentViewSet(ImportExportMixin, BaseViewSet):
 
     def get_queryset(self):
         return visibility.scope_by_shop(
-            super().get_queryset(), self.request.user, full_roles={"Manager", "Administrative", "Accountant"}
+            super().get_queryset(), self.request.user, full_roles=visibility.FINANCE | {"Sales Manager"}
         )
 
 
@@ -499,7 +765,7 @@ class CashbackTxnViewSet(ImportExportMixin, BaseViewSet):
 
     def get_queryset(self):
         return visibility.scope_by_shop(
-            super().get_queryset(), self.request.user, full_roles={"Manager", "Administrative", "Accountant"}
+            super().get_queryset(), self.request.user, full_roles=visibility.FINANCE | {"Sales Manager"}
         )
 
 
@@ -515,7 +781,7 @@ class PayoutViewSet(BaseViewSet):
 
     def get_queryset(self):
         return visibility.scope_by_shop(
-            super().get_queryset(), self.request.user, full_roles={"Manager", "Administrative", "Accountant"}
+            super().get_queryset(), self.request.user, full_roles=visibility.FINANCE | {"Sales Manager"}
         )
 
 
@@ -639,7 +905,10 @@ class DealerViewSet(ImportExportMixin, BaseViewSet):
     module = "shops"
     queryset = Dealer.objects.select_related("ase").all()
     serializer_class = DealerSerializer
-    search_fields = ["code", "name", "region", "area", "territory", "contact_number", "address", "owner", "srEmail"]
+    search_fields = [
+        "code", "name", "region", "area", "territory", "contact_number", "address", "owner", "srEmail",
+        "ase__id_no", "ase__name",
+    ]
     filterset_fields = ["region", "area", "territory", "ase", "category", "zone", "district", "thana", "srEmail"]
     ordering_fields = ["code", "name", "createdAt", "sales30d", "due", "credit"]
     spec = DEALER_SPEC
@@ -649,8 +918,13 @@ class DealerViewSet(ImportExportMixin, BaseViewSet):
         # Accountant isn't part of the sales hierarchy (no downline), but
         # needs company-wide dealer visibility for receivables (Dealer.due) —
         # same exemption the old ShopViewSet carried.
+        if self.request.user.is_authenticated and self.request.user.role in visibility.NO_SALES_DATA:
+            # Dealer rows carry dues / 30-day sales — sales information the
+            # Warehouse login must not see. (Its challans get the address via
+            # WarehouseOrderSerializer instead.)
+            return super().get_queryset().none()
         return visibility.scope_by_email(
-            super().get_queryset(), self.request.user, "srEmail", full_roles={"Manager", "Accountant"}
+            super().get_queryset(), self.request.user, "srEmail", full_roles=visibility.EVERYTHING | {"Accountant"}
         )
 
 
@@ -746,6 +1020,12 @@ def public_invoice(request, invoice_id):
                 "stage": order.stage,
                 "deliveredDate": order.deliveredDate,
                 "offer": order.offer,
+                "extraDiscountType": order.extraDiscountType,
+                "extraDiscountValue": order.extraDiscountValue,
+                "signatureInfo": (
+                    {"name": order.signature.name, "designation": order.signature.designation, "image": order.signature.image}
+                    if order.signature_id else None
+                ),
                 "lines": [
                     {"sku": l.sku, "name": l.name, "qty": l.qty, "price": l.price, "unit_type": l.unit_type}
                     for l in order.lines.all()

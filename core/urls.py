@@ -27,6 +27,7 @@ from .views import (
     PromotionHistoryViewSet,
     RegionViewSet,
     SalesOrderViewSet,
+    DigitalSignatureViewSet,
     SalesmanViewSet,
     ShopCategoryViewSet,
     ShopReviewViewSet,
@@ -47,6 +48,7 @@ router.register("dealers", DealerViewSet)
 # without having to track down and update every one of them.
 router.register("shops", DealerViewSet, basename="shops")
 router.register("sales", SalesOrderViewSet)
+router.register("signatures", DigitalSignatureViewSet)
 router.register("offers", OfferViewSet)
 router.register("offer-accruals", OfferAccrualViewSet)
 router.register("salesmen", SalesmanViewSet)

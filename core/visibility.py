@@ -38,8 +38,17 @@ than "an unscoped legacy row remains visible a little too broadly".
 """
 from django.db.models import Q
 
-#: Roles with no restriction at all — see every row.
-EVERYTHING = {"Manager"}
+#: Roles with no restriction at all on sales-floor data — see every row.
+#: Super Admin (stored "Manager"), Admin, and Manager (stored "Sales Manager").
+EVERYTHING = {"Manager", "Admin", "Sales Manager"}
+
+#: Finance-side data (ledger) — Super Admin, Admin and the finance logins.
+FINANCE = {"Manager", "Admin", "Administrative", "Accountant"}
+
+#: Roles that must never read money/sales rows at all (spec: Warehouse sees
+#: no sales information). Checked before any of the pass-through rules below,
+#: which would otherwise leak unattributable rows to a role with no downline.
+NO_SALES_DATA = {"Warehouse"}
 
 
 def downline_names_and_emails(user):
@@ -107,7 +116,7 @@ def scope_by_employee_fk(qs, user, fk_field, full_roles=EVERYTHING):
 #: is tighter than the general self+downline rule — a DSM does not get to
 #: browse their downline's salaries just because sales data is scoped that
 #: way. Only Manager and HR see anyone else's row.
-HR_FULL_VISIBILITY = {"Manager", "HR"}
+HR_FULL_VISIBILITY = {"Manager", "Admin", "HR"}
 
 
 def scope_hr_self(qs, user):
@@ -141,6 +150,8 @@ def scope_by_shop(qs, user, shop_field="shop", full_roles=EVERYTHING):
     else in this module. (Dealer absorbed the old Shop/Outlet model — see
     migration 0016_migrate_shops_into_dealers.)"""
     if not user or not getattr(user, "is_authenticated", False):
+        return qs.none()
+    if user.role in NO_SALES_DATA:
         return qs.none()
     if user.role in full_roles:
         return qs

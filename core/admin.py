@@ -2,6 +2,7 @@ from django.contrib import admin
 from django.contrib.auth.admin import UserAdmin as BaseUserAdmin
 
 from .models import (
+    DigitalSignature,
     Area,
     Attendance,
     Brand,
@@ -189,3 +190,8 @@ class EmployeePunishmentAdmin(admin.ModelAdmin):
     list_display = ("id", "employee", "date", "severity", "offense")
     list_filter = ("severity",)
     search_fields = ("id", "employee__name")
+
+
+@admin.register(DigitalSignature)
+class DigitalSignatureAdmin(admin.ModelAdmin):
+    list_display = ("name", "designation", "is_default", "active")

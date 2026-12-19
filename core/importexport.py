@@ -42,6 +42,10 @@ class Column:
     # Shown in exports for reference (e.g. a related record's name) but never
     # written back on import.
     export_only: bool = False
+    # Not a model field: excluded from the DB query on export (the spec's
+    # fill_export fills it in) and stripped before save on import (the
+    # spec's clean_row consumes it).
+    virtual: bool = False
 
 
 @dataclass
@@ -52,6 +56,17 @@ class Spec:
     filename: str  # "shops"
     id_field: str  # primary key column, used to decide insert vs update
     columns: list = field(default_factory=list)
+    # Optional hooks for virtual columns (see Column.virtual):
+    #   fill_export(rows) mutates exported row dicts in place;
+    #   clean_row(row) -> row, raising ValueError("message") to reject a row.
+    fill_export: object = None
+    clean_row: object = None
+
+    def db_keys(self) -> list:
+        return [c.key for c in self.columns if not c.virtual]
+
+    def virtual_keys(self) -> set:
+        return {c.key for c in self.columns if c.virtual}
 
     def by_header(self) -> dict:
         """Header text (normalised) -> Column, for reading uploaded files."""

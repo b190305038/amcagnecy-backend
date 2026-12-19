@@ -51,8 +51,24 @@ _ALL_EXCEPT_ACCOUNTING_AND_HR = [
 # side effects of completing a sale still work via DERIVED below.
 _FIELD_SALES = {"write": ["sales", "attendance"], "delete": []}
 
+# Every module an Admin may run. Everything Super Admin can, except Digital
+# Signature management ("signatures"), which the spec reserves for Super Admin.
+_ADMIN_MODULES = [
+    "products", "targets", "shops", "sales", "offers", "offer-accruals",
+    "attendance", "payments", "cashback", "accounting", "hr", "settings",
+]
+
+#: Roles that may approve (Confirm) / cancel invoices and see every
+#: sales-floor row company-wide. "Manager" is the stored value of Super Admin.
+APPROVERS = {"Manager", "Admin", "Sales Manager"}
+
 PERMS = {
     "Manager": {"write": ["*"], "delete": ["*"]},
+    "Admin": {"write": _ADMIN_MODULES, "delete": _ADMIN_MODULES},
+    # Shown as "Manager" in the UI. Runs the sales operation company-wide
+    # (approves invoices, sees the full DSM->FSE hierarchy) but, like DSM/ASM,
+    # has no Accounts/HR/Settings writes.
+    "Sales Manager": {"write": _ALL_EXCEPT_ACCOUNTING_AND_HR, "delete": _ALL_EXCEPT_ACCOUNTING_AND_HR},
     "DSM": {"write": _ALL_EXCEPT_ACCOUNTING_AND_HR, "delete": _ALL_EXCEPT_ACCOUNTING_AND_HR},
     "ASM": {"write": _ALL_EXCEPT_ACCOUNTING_AND_HR, "delete": _ALL_EXCEPT_ACCOUNTING_AND_HR},
     "ASE": _FIELD_SALES,

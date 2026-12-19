@@ -304,7 +304,7 @@ SALES_ORDER_SPEC = Spec(
         Column(
             key="stage",
             header="Stage",
-            choices=lambda: ["Draft", "Confirmed", "Delivered"],
+            choices=lambda: ["Pending", "Confirmed", "Dispatched", "Delivered", "Cancelled"],
             help="Order stage.",
             sample="Delivered",
         ),
@@ -713,6 +713,72 @@ def _employee_id_nos():
     return lambda: list(Employee.objects.exclude(status="Pending").values_list("id_no", flat=True)[:200])
 
 
+def _dealer_fill_export(rows):
+    """Add Region/Area/Territory codes to exported dealer rows, looked up by
+    the stored names (codes are never stored on Dealer itself)."""
+    from .models import Region
+
+    regions = {r.name: r.code for r in Region.objects.all()}
+    areas = {a.name: a.code for a in Area.objects.all()}
+    territories = {(t.area.name, t.name): t.code for t in Territory.objects.select_related("area")}
+    for row in rows:
+        row["region_code"] = regions.get(row.get("region") or "", "")
+        row["area_code"] = areas.get(row.get("area") or "", "")
+        row["territory_code"] = territories.get((row.get("area") or "", row.get("territory") or ""), "")
+
+
+def _dealer_clean_row(row):
+    """Codes are the primary reference. A code that exists in Settings fills
+    in (and overrides) the matching name; a code that doesn't exist rejects
+    the row; codes that contradict each other's hierarchy reject the row."""
+    from .models import Region
+
+    rc = str(row.get("region_code") or "").strip()
+    ac = str(row.get("area_code") or "").strip()
+    tc = str(row.get("territory_code") or "").strip()
+    errors = []
+    region = area = territory = None
+
+    if rc:
+        region = Region.objects.filter(code__iexact=rc).first()
+        if region is None:
+            errors.append(f"Region Code '{rc}' does not exist in Settings")
+    if ac:
+        area = Area.objects.select_related("region").filter(code__iexact=ac).first()
+        if area is None:
+            errors.append(f"Area Code '{ac}' does not exist in Settings")
+    if tc:
+        qs = Territory.objects.select_related("area", "area__region").filter(code__iexact=tc)
+        if area is not None:
+            qs = qs.filter(area=area) or Territory.objects.select_related("area", "area__region").filter(code__iexact=tc)
+        territory = qs.first()
+        if territory is None:
+            errors.append(f"Territory Code '{tc}' does not exist in Settings")
+    if errors:
+        raise ValueError("; ".join(errors))
+
+    if territory is not None:
+        if area is not None and territory.area_id != area.pk:
+            raise ValueError(f"Territory Code '{tc}' belongs to Area '{territory.area.name}', not Area Code '{ac}'")
+        area = area or territory.area
+    if area is not None:
+        if region is not None and area.region_id and area.region_id != region.pk:
+            raise ValueError(f"Area '{area.name}' belongs to Region '{area.region.name}', not Region Code '{rc}'")
+        region = region or area.region
+
+    if region is not None:
+        row["region"] = region.name
+    if area is not None:
+        row["area"] = area.name
+    if territory is not None:
+        row["territory"] = territory.name
+
+    missing = [label for key, label in (("area", "Area"), ("territory", "Territory")) if not str(row.get(key) or "").strip()]
+    if missing:
+        raise ValueError(" and ".join(missing) + " required (give the code or the name)")
+    return row
+
+
 DEALER_SPEC = Spec(
     name="Dealers",
     filename="dealers",
@@ -727,9 +793,12 @@ DEALER_SPEC = Spec(
         Column(key="ase_id", header="Assigned (ASE/FSE) Code", kind="fk", choices=_employee_id_nos(), help="Employee ID of whoever covers this dealer. Leave blank if unassigned.", sample="EMP-001"),
         Column(key="ase__name", header="Assigned (ASE/FSE) Name", export_only=True, help="Filled in automatically from the Assigned (ASE/FSE) Code — not read on import.", sample="Md. Karim"),
         Column(key="category", header="Category", choices=_active_names(ShopCategory), sample="Retail"),
-        Column(key="region", header="Region", choices=_region_names(), help="Region from Settings.", sample="Dhaka"),
-        Column(key="area", header="Area", required=True, choices=_active_names(Area), help="Area from Settings.", sample="Dhaka North"),
-        Column(key="territory", header="Territory", required=True, choices=_territory_names(), help="Territory from Settings.", sample="Uttara"),
+        Column(key="region_code", header="Region Code", virtual=True, help="Region Code from Settings. Codes win: the Region name is filled in from Settings.", sample="R-01"),
+        Column(key="region", header="Region", choices=_region_names(), help="Region from Settings (optional when Region Code is given).", sample="Dhaka"),
+        Column(key="area_code", header="Area Code", virtual=True, help="Area Code from Settings. Codes win: the Area name is filled in from Settings.", sample="A-01"),
+        Column(key="area", header="Area", choices=_active_names(Area), help="Area from Settings (optional when Area Code is given).", sample="Dhaka North"),
+        Column(key="territory_code", header="Territory Code", virtual=True, help="Territory Code from Settings. Codes win: the Territory name is filled in from Settings.", sample="T-01"),
+        Column(key="territory", header="Territory", choices=_territory_names(), help="Territory from Settings (optional when Territory Code is given).", sample="Uttara"),
         Column(key="zone", header="Division", help="Optional top-level geography.", sample="Dhaka"),
         Column(key="district", header="District", help="Optional district.", sample="Dhaka"),
         Column(key="thana", header="Thana", help="Optional thana / upazila.", sample="Gulshan"),
@@ -737,6 +806,8 @@ DEALER_SPEC = Spec(
         Column(key="credit", header="Credit Limit (৳)", kind="number", help="Max credit allowed.", sample="50000"),
         Column(key="srEmail", header="Assigned Email (auto)", help="Filled in automatically from the Assigned (ASE/FSE) Code.", sample="karim@example.com"),
     ],
+    fill_export=_dealer_fill_export,
+    clean_row=_dealer_clean_row,
 )
 
 
