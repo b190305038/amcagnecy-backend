@@ -9,7 +9,6 @@ from .importexport import Column, Spec
 from .models import (
     Area,
     Brand,
-    Product,
     ProductCategory,
     ProductSegment,
     Salesman,
@@ -304,7 +303,7 @@ SALES_ORDER_SPEC = Spec(
         Column(
             key="stage",
             header="Stage",
-            choices=lambda: ["Pending", "Confirmed", "Dispatched", "Delivered", "Cancelled"],
+            choices=lambda: ["Pending", "Confirmed", "Packed", "Delivered", "Cancelled"],
             help="Order stage.",
             sample="Delivered",
         ),

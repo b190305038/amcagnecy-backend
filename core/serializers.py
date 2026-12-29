@@ -97,7 +97,7 @@ class SalesOrderSerializer(serializers.ModelSerializer):
         # can't skip them (e.g. jump Pending -> Delivered without deducting).
         read_only_fields = [
             "publicToken", "stage", "stockDeducted", "confirmedDate", "confirmedBy",
-            "dispatchedDate", "dispatchedBy", "cancelledDate", "signature",
+            "packedDate", "packedBy", "deliveredBy", "cancelledDate", "signature",
         ]
 
     def get_signatureInfo(self, obj):
@@ -204,8 +204,9 @@ class WarehouseOrderSerializer(serializers.ModelSerializer):
     class Meta:
         model = SalesOrder
         fields = [
-            "id", "date", "shop", "sr", "items", "stage", "lines", "address", "contact",
-            "confirmedDate", "confirmedBy", "dispatchedDate", "dispatchedBy", "deliveredDate",
+            # No `sr` (who sold it) either — that is sales information too.
+            "id", "date", "shop", "items", "stage", "lines", "address", "contact",
+            "confirmedDate", "confirmedBy", "packedDate", "packedBy", "deliveredDate", "deliveredBy",
         ]
         read_only_fields = fields
 

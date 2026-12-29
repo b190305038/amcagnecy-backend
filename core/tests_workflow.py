@@ -1,7 +1,7 @@
 """
 Tests for the 2026-12 enhancement set:
 
-  - invoice lifecycle Pending -> Confirmed -> Dispatched -> Delivered / Cancelled
+  - invoice lifecycle Pending -> Confirmed -> Packed -> Delivered / Cancelled
   - stock reservation (pending) and one-time deduction (confirmed)
   - Warehouse visibility (approved orders only, no money fields)
   - Super Admin / Admin / Manager approval rights
@@ -21,7 +21,6 @@ from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import override_settings
 from django.utils import timezone
 from openpyxl import Workbook, load_workbook
-from rest_framework import status
 from rest_framework.test import APITestCase
 
 from core.models import (
@@ -127,12 +126,12 @@ class LifecycleTests(WorkflowBase):
         # Retrying the confirm is refused, and never deducts twice.
         self.assertEqual(self.move(self.manager, "INV-1", "Confirmed").status_code, 400)
         self.assertEqual(self.pcs(), 66)
-        self.assertEqual(self.move(self.warehouse, "INV-1", "Dispatched").status_code, 200)
+        self.assertEqual(self.move(self.warehouse, "INV-1", "Packed").status_code, 200)
         res = self.move(self.admin, "INV-1", "Delivered", payment="Cash")
         self.assertEqual(res.status_code, 200, res.data)
         order = SalesOrder.objects.get(pk="INV-1")
         self.assertEqual(order.stage, "Delivered")
-        self.assertTrue(order.deliveredDate and order.dispatchedDate and order.confirmedDate)
+        self.assertTrue(order.deliveredDate and order.packedDate and order.confirmedDate)
         self.assertEqual(order.payment, "Cash")
         self.assertEqual(self.pcs(), 66)
 
@@ -183,7 +182,7 @@ class LifecycleTests(WorkflowBase):
     def test_delivered_order_cannot_be_cancelled(self):
         self.place(self.ase)
         self.move(self.superadmin, "INV-1", "Confirmed")
-        self.move(self.superadmin, "INV-1", "Dispatched")
+        self.move(self.superadmin, "INV-1", "Packed")
         self.move(self.superadmin, "INV-1", "Delivered")
         self.assertEqual(self.move(self.superadmin, "INV-1", "Cancelled").status_code, 400)
 
@@ -201,7 +200,25 @@ class WarehouseTests(WorkflowBase):
             self.assertNotIn(money, rows[0])
         self.assertEqual(rows[0]["lines"][0]["qty"], 1)
         self.assertEqual(self.client.get("/api/sales/INV-1/").status_code, 404)
-        self.assertEqual(self.move(self.warehouse, "INV-1", "Dispatched").status_code, 404)
+        self.assertEqual(self.move(self.warehouse, "INV-1", "Packed").status_code, 404)
+        self.assertNotIn("sr", rows[0], "who sold it is sales information")
+
+    def test_warehouse_completes_packing_then_delivery(self):
+        self.place(self.ase)
+        self.move(self.superadmin, "INV-1", "Confirmed")
+        payment_before = SalesOrder.objects.get(pk="INV-1").payment
+        # Delivery can't come before packing.
+        self.assertEqual(self.move(self.warehouse, "INV-1", "Delivered").status_code, 400)
+        self.assertEqual(self.move(self.warehouse, "INV-1", "Packed").status_code, 200)
+        res = self.move(self.warehouse, "INV-1", "Delivered", payment="bKash")
+        self.assertEqual(res.status_code, 200, res.data)
+        order = SalesOrder.objects.get(pk="INV-1")
+        self.assertEqual(order.stage, "Delivered")
+        self.assertEqual(order.packedBy, self.warehouse.name)
+        self.assertEqual(order.deliveredBy, self.warehouse.name)
+        self.assertEqual(order.payment, payment_before, "Warehouse must not set payment")
+        # Warehouse still can't cancel.
+        self.assertEqual(self.move(self.warehouse, "INV-1", "Cancelled").status_code, 403)
 
     def test_warehouse_cannot_read_sales_information(self):
         self.as_(self.warehouse)
@@ -262,6 +279,110 @@ class HierarchyTests(WorkflowBase):
         self.assertEqual(self.get(self.ase, root=self.fse.id_no).status_code, 200)
         self.assertEqual([p["id_no"] for p in self.get(self.asm, root=self.fse.id_no).data["path"]],
                          [self.asm.id_no, self.ase.id_no, self.fse.id_no])
+
+
+class HierarchyDrilldownTests(APITestCase):
+    """Admin's click-through: DSM list -> ASMs -> ASEs -> invoices, on a
+    realistic dummy team, including the cases that used to drop sales
+    (blank Reports To, reporting to Admin, unknown salesperson email)."""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.admin = make_user("admin@d.com", "Admin", name="Admin")
+        cls.dsm_a = make_user("dsma@d.com", "DSM", name="DSM Dhaka")
+        cls.dsm_b = make_user("dsmb@d.com", "DSM", name="DSM Ctg")
+        cls.asm_a1 = make_user("asma1@d.com", "ASM", cls.dsm_a, "ASM Uttara")
+        cls.asm_a2 = make_user("asma2@d.com", "ASM", cls.dsm_a, "ASM Mirpur")
+        cls.asm_b1 = make_user("asmb1@d.com", "ASM", cls.dsm_b, "ASM Agrabad")
+        cls.ase_1 = make_user("ase1@d.com", "ASE", cls.asm_a1, "ASE Rahim")
+        cls.ase_2 = make_user("ase2@d.com", "ASE", cls.asm_a1, "ASE Karim")
+        cls.ase_3 = make_user("ase3@d.com", "ASE", cls.asm_b1, "ASE Salam")
+        cls.fse_1 = make_user("fse1@d.com", "FSE", cls.ase_1, "FSE Jamal")
+        cls.orphan = make_user("orphan@d.com", "ASE", None, "ASE NoBoss")
+        cls.under_admin = make_user("ua@d.com", "ASE", cls.admin, "ASE UnderAdmin")
+        rows = [
+            ("I-01", cls.ase_1, 1000, "2026-07-02", "Delivered"),
+            ("I-02", cls.ase_1, 2000, "2026-07-03", "Confirmed"),
+            ("I-03", cls.ase_2, 1500, "2026-07-04", "Pending"),
+            ("I-04", cls.fse_1, 500, "2026-07-05", "Packed"),
+            ("I-05", cls.asm_a1, 300, "2026-07-06", "Delivered"),
+            ("I-06", cls.dsm_a, 200, "2026-07-07", "Delivered"),
+            ("I-07", cls.ase_3, 4000, "2026-07-08", "Delivered"),
+            ("I-08", cls.orphan, 700, "2026-07-09", "Delivered"),
+            ("I-09", cls.under_admin, 800, "2026-07-10", "Delivered"),
+            ("I-10", None, 900, "2026-07-11", "Delivered"),        # unknown email
+            ("I-11", cls.ase_1, 5555, "2026-07-12", "Cancelled"),  # never counted
+            ("I-12", cls.ase_1, 6666, "2026-06-30", "Delivered"),  # outside range
+        ]
+        for inv, who, amount, d, stage in rows:
+            SalesOrder.objects.create(
+                id=inv, date=d, shop="Dealer", sr=who.name if who else "Old Salesman",
+                srEmail=who.email if who else "left@d.com", amount=amount,
+                payment="Credit", status="Due", stage=stage,
+            )
+
+    def get(self, user, **params):
+        self.client.force_authenticate(user)
+        q = "&".join(f"{k}={v}" for k, v in {"from": "2026-07-01", "to": "2026-07-31", **params}.items())
+        res = self.client.get(f"/api/sales/hierarchy/?{q}")
+        self.assertEqual(res.status_code, 200, res.data)
+        return res.data
+
+    @staticmethod
+    def by_name(rows):
+        return {r["name"]: r for r in rows}
+
+    def test_top_level_adds_up_to_every_sale(self):
+        data = self.get(self.admin)
+        top = self.by_name(data["children"])
+        self.assertEqual(set(top), {"DSM Dhaka", "DSM Ctg", "ASE NoBoss", "ASE UnderAdmin", "Unassigned"})
+        self.assertEqual(top["DSM Dhaka"]["team_sales"], Decimal("5500"))  # 1000+2000+1500+500+300+200
+        self.assertEqual(top["DSM Ctg"]["team_sales"], Decimal("4000"))
+        self.assertTrue(top["ASE NoBoss"]["no_dsm"])
+        self.assertTrue(top["ASE UnderAdmin"]["no_dsm"])
+        self.assertEqual(top["Unassigned"]["team_sales"], Decimal("900"))
+        self.assertEqual(data["company_total"], Decimal("11900"))
+        self.assertEqual(sum(r["team_sales"] for r in data["children"]), data["company_total"])
+        self.assertEqual(data["company_count"], 10)
+
+    def test_click_dsm_then_asm_then_ase(self):
+        dsm = self.get(self.admin, root=self.dsm_a.id_no)
+        self.assertEqual(set(self.by_name(dsm["children"])), {"ASM Uttara", "ASM Mirpur"})
+        self.assertEqual([i["id"] for i in dsm["invoices"]], ["I-06"])
+        self.assertEqual(self.by_name(dsm["children"])["ASM Uttara"]["team_sales"], Decimal("5300"))
+        self.assertEqual(self.by_name(dsm["children"])["ASM Mirpur"]["team_sales"], Decimal("0"))
+
+        asm = self.get(self.admin, root=self.asm_a1.id_no)
+        self.assertEqual(set(self.by_name(asm["children"])), {"ASE Rahim", "ASE Karim"})
+        self.assertEqual([i["id"] for i in asm["invoices"]], ["I-05"])
+
+        ase = self.get(self.admin, root=self.ase_1.id_no)
+        self.assertEqual([i["id"] for i in ase["invoices"]], ["I-02", "I-01"])  # newest first
+        self.assertEqual(ase["root"]["own_sales"], Decimal("3000"))
+        self.assertEqual(ase["root"]["team_sales"], Decimal("3500"))  # + FSE
+        self.assertEqual([p["name"] for p in ase["path"]], ["DSM Dhaka", "ASM Uttara", "ASE Rahim"])
+
+    def test_unassigned_row_lists_its_invoices_for_admin_only(self):
+        data = self.get(self.admin, root="__unassigned__")
+        self.assertEqual([i["id"] for i in data["invoices"]], ["I-10"])
+        self.client.force_authenticate(self.dsm_a)
+        self.assertEqual(self.client.get("/api/sales/hierarchy/?root=__unassigned__").status_code, 403)
+
+    def test_dsm_and_asm_logins_see_only_their_branch(self):
+        dsm = self.get(self.dsm_a)
+        self.assertEqual(dsm["root"]["name"], "DSM Dhaka")
+        self.assertNotIn("company_total", dsm)
+        self.assertEqual(set(self.by_name(dsm["children"])), {"ASM Uttara", "ASM Mirpur"})
+        self.client.force_authenticate(self.dsm_a)
+        self.assertEqual(self.client.get(f"/api/sales/hierarchy/?root={self.ase_3.id_no}").status_code, 403)
+        asm = self.get(self.asm_a1, root=self.ase_2.id_no)
+        self.assertEqual([i["id"] for i in asm["invoices"]], ["I-03"])
+        self.assertEqual([p["name"] for p in asm["path"]], ["ASM Uttara", "ASE Karim"])
+
+    def test_all_time_includes_out_of_range_sale(self):
+        self.client.force_authenticate(self.admin)
+        data = self.client.get("/api/sales/hierarchy/").data
+        self.assertEqual(data["company_total"], Decimal("18566"))
 
 
 class SignatureTests(WorkflowBase):

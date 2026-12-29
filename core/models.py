@@ -296,15 +296,17 @@ class SalesOrder(models.Model):
     #   Pending    -> placed; stock is only RESERVED (not deducted)
     #   Confirmed  -> approved by Super Admin / Admin / Manager; stock deducted
     #                 once (paid + free lines); now visible to Warehouse
-    #   Dispatched -> Warehouse marks goods as left the warehouse
-    #   Delivered  -> delivery + payment captured (Confirm Delivery)
+    #   Packed     -> Warehouse (or an approver) marks "Packing Completed"
+    #   Delivered  -> Warehouse marks "Delivery Completed", or an approver
+    #                 confirms delivery with payment (Confirm Delivery)
     #   Cancelled  -> reservation released / deducted stock restored
     stage = models.CharField(max_length=20, default="Pending")
     deliveredDate = models.CharField(max_length=20, blank=True, default="")  # ISO date, set on delivery
+    deliveredBy = models.CharField(max_length=200, blank=True, default="")
     confirmedDate = models.CharField(max_length=20, blank=True, default="")
     confirmedBy = models.CharField(max_length=200, blank=True, default="")
-    dispatchedDate = models.CharField(max_length=20, blank=True, default="")
-    dispatchedBy = models.CharField(max_length=200, blank=True, default="")
+    packedDate = models.CharField(max_length=20, blank=True, default="")
+    packedBy = models.CharField(max_length=200, blank=True, default="")
     cancelledDate = models.CharField(max_length=20, blank=True, default="")
     # True once this order's quantities have been taken out of Product stock.
     # The single guard that makes "deduct only once" hold no matter how many

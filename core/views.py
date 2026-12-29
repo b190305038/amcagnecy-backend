@@ -326,13 +326,17 @@ class TargetViewSet(ImportExportMixin, BaseViewSet):
 #: stage -> (stages it may be reached from, roles allowed to move it there)
 TRANSITIONS = {
     "Confirmed": ({"Pending"}, APPROVERS),
-    "Dispatched": ({"Confirmed"}, APPROVERS | {"Warehouse"}),
-    "Delivered": ({"Dispatched"}, APPROVERS),
-    "Cancelled": ({"Pending", "Confirmed", "Dispatched"}, APPROVERS),
+    # Warehouse: "Packing Completed" then "Delivery Completed".
+    "Packed": ({"Confirmed"}, APPROVERS | {"Warehouse"}),
+    "Delivered": ({"Packed"}, APPROVERS | {"Warehouse"}),
+    "Cancelled": ({"Pending", "Confirmed", "Packed"}, APPROVERS),
 }
 
+#: Pseudo root id for invoices whose srEmail matches no employee.
+UNASSIGNED = "__unassigned__"
+
 #: Stages a Warehouse login may see — never Pending (unapproved) or Cancelled.
-WAREHOUSE_STAGES = ["Confirmed", "Dispatched", "Delivered"]
+WAREHOUSE_STAGES = ["Confirmed", "Packed", "Delivered"]
 
 
 class SalesOrderViewSet(ImportExportMixin, BaseViewSet):
@@ -365,7 +369,7 @@ class SalesOrderViewSet(ImportExportMixin, BaseViewSet):
 
     def get_permissions(self):
         # transition/hierarchy do their own role checks (Warehouse may
-        # dispatch without any "sales" write grant).
+        # pack/deliver without any "sales" write grant).
         if self.action in ("transition", "hierarchy", "reservations"):
             return [IsAuthenticated()]
         return super().get_permissions()
@@ -382,7 +386,7 @@ class SalesOrderViewSet(ImportExportMixin, BaseViewSet):
     # -- lifecycle -----------------------------------------------------------
     @action(detail=True, methods=["post"])
     def transition(self, request, pk=None):
-        """Move an order along Pending -> Confirmed -> Dispatched -> Delivered
+        """Move an order along Pending -> Confirmed -> Packed -> Delivered
         (or -> Cancelled). The only way `stage` changes (it is read-only on
         the serializer). Stock is deducted exactly once, at Confirmed, and
         put back on Cancelled."""
@@ -441,12 +445,15 @@ class SalesOrderViewSet(ImportExportMixin, BaseViewSet):
                 order.signature = sig
                 order.confirmedDate = today
                 order.confirmedBy = user.name
-            elif target == "Dispatched":
-                order.dispatchedDate = today
-                order.dispatchedBy = user.name
+            elif target == "Packed":
+                order.packedDate = today
+                order.packedBy = user.name
             elif target == "Delivered":
                 order.deliveredDate = today
-                if request.data.get("payment"):
+                order.deliveredBy = user.name
+                # Payment method is captured only by an approver's Confirm
+                # Delivery; Warehouse never touches sales/payment data.
+                if user.role != "Warehouse" and request.data.get("payment"):
                     order.payment = str(request.data["payment"])[:40]
             elif target == "Cancelled":
                 if order.stockDeducted:
@@ -490,7 +497,14 @@ class SalesOrderViewSet(ImportExportMixin, BaseViewSet):
         company-wide roles start at the DSM list; everyone else at themselves.
         Sales = every non-cancelled invoice whose srEmail is that person
         (own) plus all of their downline's (team). Returns the root, its
-        direct reports and the root's own invoices."""
+        direct reports and the root's own invoices.
+
+        The company-wide top level must add up to every sale, so next to the
+        DSMs it also lists anyone whose sales sit under no DSM (blank
+        "Reports To", or reporting straight to Admin/Manager) — flagged
+        `no_dsm` — and one "Unassigned" row (root=UNASSIGNED) for invoices
+        whose srEmail matches no employee at all. `company_total` is the
+        plain sum of every invoice in the range, for cross-checking."""
         from django.db.models import Count, Sum
 
         user = request.user
@@ -552,6 +566,30 @@ class SalesOrderViewSet(ImportExportMixin, BaseViewSet):
                 "child_designations": dict(counts),
             }
 
+        known_emails = {e.email for e in employees.values()}
+
+        def unassigned_orders():
+            return orders.exclude(srEmail__in=known_emails)
+
+        if root_id == UNASSIGNED:
+            if not full:
+                return Response({"detail": "That employee is outside your team."}, status=status.HTTP_403_FORBIDDEN)
+            rows = unassigned_orders().order_by("-date", "-id")
+            agg = rows.aggregate(total=Sum("amount"), n=Count("id"))
+            root = {
+                "id_no": UNASSIGNED, "name": "Unassigned", "email": "", "designation": "",
+                "reports_to": None, "own_sales": agg["total"] or Decimal("0"), "own_count": agg["n"],
+                "team_sales": agg["total"] or Decimal("0"), "team_count": agg["n"],
+                "child_count": 0, "child_designations": {},
+            }
+            invoices = [
+                {"id": o.id, "date": o.date, "shop": o.shop, "items": o.items, "amount": o.amount,
+                 "stage": o.stage, "sr": o.sr}
+                for o in rows[:500]
+            ]
+            return Response({"root": root, "children": [], "invoices": invoices,
+                             "path": [{"id_no": UNASSIGNED, "name": "Unassigned", "designation": ""}], "full": full})
+
         if root_id:
             if root_id not in employees:
                 return Response({"detail": "Employee not found."}, status=status.HTTP_404_NOT_FOUND)
@@ -577,11 +615,55 @@ class SalesOrderViewSet(ImportExportMixin, BaseViewSet):
                 cur = employees.get(cur.reports_to_id) if cur.reports_to_id else None
         else:
             root = None
-            kids = [node(i) for i, e in employees.items() if e.designation == "DSM"]
+            dsm_ids = [i for i, e in employees.items() if e.designation == "DSM"]
+            # Everyone already counted under some DSM.
+            covered = set()
+            stack = list(dsm_ids)
+            while stack:
+                i = stack.pop()
+                if i in covered:
+                    continue
+                covered.add(i)
+                stack.extend(children.get(i, []))
+            # Highest person of each uncovered branch that has sales. A sales
+            # role (ASM/ASE/FSE) heads its branch even with no own sales; an
+            # Admin/Manager only shows when they sold something themselves —
+            # otherwise their reports are listed directly.
+            sales_roles = {"ASM", "ASE", "FSE"}
+
+            def heads_branch(i):
+                e = employees[i]
+                return e.designation in sales_roles or own.get(e.email, (0, 0))[1] > 0
+
+            orphans = []
+            for i, e in employees.items():
+                if i in covered or team(i)[1] == 0 or not heads_branch(i):
+                    continue
+                boss = e.reports_to_id
+                if boss in employees and boss not in covered and team(boss)[1] > 0 and heads_branch(boss):
+                    continue  # their boss is listed instead and includes them
+                orphans.append(i)
+            kids = [node(i) for i in dsm_ids]
+            for i in orphans:
+                n = node(i)
+                n["no_dsm"] = True
+                kids.append(n)
             invoices = []
             path = []
         kids.sort(key=lambda r: (-r["team_sales"], r["name"]))
-        return Response({"root": root, "children": kids, "invoices": invoices, "path": path, "full": full})
+        extra = {}
+        if full and root is None:
+            un = unassigned_orders().aggregate(total=Sum("amount"), n=Count("id"))
+            if un["n"]:
+                kids.append({
+                    "id_no": UNASSIGNED, "name": "Unassigned", "email": "", "designation": "",
+                    "reports_to": None, "own_sales": un["total"] or Decimal("0"), "own_count": un["n"],
+                    "team_sales": un["total"] or Decimal("0"), "team_count": un["n"],
+                    "child_count": 0, "child_designations": {}, "unassigned": True,
+                })
+            tot = orders.aggregate(total=Sum("amount"), n=Count("id"))
+            extra = {"company_total": tot["total"] or Decimal("0"), "company_count": tot["n"]}
+        return Response({"root": root, "children": kids, "invoices": invoices, "path": path, "full": full, **extra})
 
 
 class DigitalSignatureViewSet(BaseViewSet):
