@@ -9,3 +9,7 @@ env/
 .DS_Store
 /media/
 /staticfiles/
+
+# Docker
+.env.docker
+docker/initdb/*.sql

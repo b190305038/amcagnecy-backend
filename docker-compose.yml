@@ -1,0 +1,49 @@
+# Local stack: MariaDB 11.4 LTS + the Django API.
+#
+#   copy .env.docker.example .env.docker   (then edit the passwords)
+#   docker compose up -d --build
+#
+# API:       http://localhost:8000/api/
+# Database:  127.0.0.1:3308 from the host (HeidiSQL etc.); 3306/3307 are
+#            already taken by XAMPP and the MariaDB 12.3 service.
+services:
+  db:
+    image: mariadb:11.4
+    restart: unless-stopped
+    env_file: .env.docker
+    command:
+      # Match the collation the existing amcagency dumps use.
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+    ports:
+      - "3308:3306"
+    volumes:
+      - db_data:/var/lib/mysql
+      # Any .sql file here is imported once, on the very first start
+      # (when db_data is still empty). Used to seed from an existing dump.
+      - ./docker/initdb:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  web:
+    build: .
+    restart: unless-stopped
+    env_file: .env.docker
+    environment:
+      DB_ENGINE: mysql
+      DB_HOST: db
+      DB_PORT: "3306"
+    ports:
+      - "8000:8000"
+    volumes:
+      - media:/app/media
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  db_data:
+  media:

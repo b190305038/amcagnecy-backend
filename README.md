@@ -150,3 +150,19 @@ server with `VITE_API_URL` in `sales-monitoring/.env`.
   `check_in`/`check_out`) back to `in`/`out` in the JSON.
 - Switch to PostgreSQL later by changing only the `DATABASES` block in
   `config/settings.py`.
+
+## Running with Docker
+
+Runs the API with its own MariaDB 11.4 (no XAMPP needed).
+
+```bash
+cp .env.docker.example .env.docker   # then change the passwords
+docker compose up -d --build
+```
+
+- API: http://localhost:8000/api/ — migrations and `collectstatic` run automatically on start.
+- Database from the host: `127.0.0.1:3308`, user/password from `.env.docker`.
+- Seed data: any `.sql` dump in `docker/initdb/` is imported on the **first** start only (gitignored).
+  To re-import, `docker compose down -v` (this deletes the database volume) and start again.
+- Admin user: `docker compose exec web python manage.py createsuperuser`
+- Logs: `docker compose logs -f web`
